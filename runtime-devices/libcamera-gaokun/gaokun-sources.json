@@ -1,0 +1,79 @@
+{
+  "abbs_revision": "1455c7aba657718f19fa5c3488923606b67a03ad",
+  "android_revision": "af9b6aab43941e6ac6b5e2b8b7146cba600b2536",
+  "upstream": "df8e348d64b4932a0676256ed24f0da3ee9438bc",
+  "patches": [
+    {
+      "source": "patches/libcamera/0001-base-thread-use-sched_setaffinity-on-bionic.patch",
+      "exported_from": "978f99485bf34f63866bf90166f22acd71fbc2ea"
+    },
+    {
+      "source": "patches/libcamera/0002-ipa-libipa-add-hi846-camera-sensor-helper.patch",
+      "exported_from": "34c786c40044f175f8a446969466bb22eeec2aa6"
+    },
+    {
+      "source": "patches/libcamera/0003-ipa-manager-allow-trusting-unsigned-ipa.patch",
+      "exported_from": "9db68bb6a6c923d26ef11a074f600b966caefdcd"
+    },
+    {
+      "source": "patches/libcamera/0004-ipa-libipa-add-ov13b10-sensor-helper-and-properties.patch",
+      "exported_from": "9727844016fa755ef84697857db9c3e6e6bde99b"
+    },
+    {
+      "source": "patches/libcamera/0005-libipa-camera-sensor-helper-ov13b10-model-the-analogue-gain-steps.patch",
+      "exported_from": "3b116bcab98354f7cf1dad8b72c95c5c25685608"
+    },
+    {
+      "source": "patches/libcamera/0006-ipa-softisp-update-the-sensor-info-on-configure.patch",
+      "exported_from": "e369e4be487205151454390030142c12cf895ce8"
+    },
+    {
+      "source": "patches/libcamera/0007-ipa-softisp-set-vblank-from-the-frame-duration-limits.patch",
+      "exported_from": "216e8964f817ad8b9b116215f69f0c2b9a43329e"
+    },
+    {
+      "source": "patches/libcamera/0008-ipa-libipa-agc-let-the-exposure-time-follow-the-frame-length.patch",
+      "exported_from": "ebe6b03fc9492f4d5ee92ac6b223b6c8cad37e14"
+    },
+    {
+      "source": "patches/libcamera/0010-ipa-softisp-awb-start-from-the-last-white-balance.patch",
+      "exported_from": "5979bace4a52902927992f809101c10e704fde1d"
+    },
+    {
+      "source": "patches/libcamera/0011-libcamera-software-isp-correct-phase-detection-pixels-before-debayering.patch",
+      "exported_from": "3373995494d65c79b1c5343804ec0d4a98784dba"
+    },
+    {
+      "source": "patches/libcamera/0012-ipa-libipa-agc-filter-over-the-frames-between-statistics.patch",
+      "exported_from": "6f1fe2dd13a579ac6903df12d0cecb7e9f077925"
+    },
+    {
+      "source": "patches/libcamera/0013-ipa-libipa-agc-mean-luminance-keep-the-target-within-the-exposure-limits.patch",
+      "exported_from": "816b37f0f2ac24ea68991ca977792156a59c5798"
+    },
+    {
+      "source": "patches/libcamera/0014-libcamera-sensor-add-the-exposure-and-gain-delays-of-the-hi846-and-ov13b10.patch",
+      "exported_from": "34f1de9713c8e6362de5ccf09fc94a2bdb99c68a"
+    },
+    {
+      "source": "patches/libcamera/0015-libcamera-report-unrecoverable-v4l2-queue-errors.patch",
+      "exported_from": "0a99386c9ee0dc96c7c56f6e57e198a2b852175c"
+    },
+    {
+      "source": "patches/libcamera/0016-ipa-libipa-agc-avoid-light-flicker.patch",
+      "exported_from": "526f3dbcf7086cf4012fa2e26fe85b2c4eb6bb98"
+    },
+    {
+      "source": "patches/libcamera/0017-include-linux-add-the-qualcomm-ife-17x-isp-header.patch",
+      "exported_from": "0877224c830b04882fcb584cffbdc68c5350606d"
+    },
+    {
+      "source": "patches/libcamera/0018-libcamera-add-the-qcom-ife-pipeline-handler-and-ipa.patch",
+      "exported_from": "8c29f2ac646ad058461135870c50c35a91e6fd31"
+    }
+  ],
+  "upstream_covered": {
+    "0009": "0.8.0 already excludes saturated pixels from AWB sums, counts unsaturated pixels, and handles zero samples; retain upstream 95% threshold."
+  },
+  "unsigned_ipa_override_enabled": false
+}

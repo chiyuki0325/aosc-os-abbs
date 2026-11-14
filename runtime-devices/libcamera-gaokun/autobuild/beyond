@@ -1,0 +1,19 @@
+# No IPA modules are installed on architectures other than amd64 and arm64 by default
+if [[ -e "$PKGDIR"/usr/lib/libcamera ]]; then
+    abinfo 'Fixing permissions problem for signed IPA modules ...'
+    find "$PKGDIR"/usr/lib/libcamera -type f -exec chmod -v 755 {} +
+fi
+
+
+gaokun_sign_ipas() {
+    local ipa_module
+    for ipa_module in "$PKGDIR"/usr/lib/libcamera/ipa/*.so; do
+        sh "$SRCDIR/src/ipa/ipa-sign.sh" "$BLDDIR/src/ipa-priv-key.pem" \
+            "$ipa_module" "$ipa_module.sign" || abdie "Failed to sign $ipa_module."
+        LD_LIBRARY_PATH="$PKGDIR/usr/lib" \
+            "$BLDDIR/src/apps/ipa-verify/ipa_verify" "$ipa_module" \
+            || abdie "IPA signature verification failed for $ipa_module."
+    done
+}
+
+AB_FILTERS+=(gaokun_sign_ipas)

@@ -1,0 +1,46 @@
+From 34c786c40044f175f8a446969466bb22eeec2aa6 Mon Sep 17 00:00:00 2001
+From: Akisaira <akisaira@outlook.com>
+Date: Sat, 12 Sep 2026 23:21:01 +0800
+Subject: [PATCH] libcamera: ipa: libipa: add CameraSensorHelper for Hynix
+ Hi-846
+
+Add a CameraSensorHelper implementation for the Hynix Hi-846 front camera sensor
+with its linear analogue gain model (gain = 1 + code / 16) and 10-bit black
+level pedestal (64 at 10-bit, scaled to 4096 in 16-bit units) so the software
+ISP AGC can control sensor analogue gain.
+
+Origin: local
+Upstream-Status: Pending
+Source-revision: af9b6aab43941e6ac6b5e2b8b7146cba600b2536
+Source-patch: patches/libcamera/0002-ipa-libipa-add-hi846-camera-sensor-helper.patch
+Source-date: introduction commit 01a9933229ca6b14c4d2310050fdaf45536db7a7 (patch has no Date header)
+---
+ src/ipa/libipa/camera_sensor_helper.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 359040e..4677c4d 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -519,6 +519,18 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("gc08a3", CameraSensorHelperGc08a3)
+ 
++class CameraSensorHelperHi846 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperHi846()
++	{
++		/* From measurement on a MateBook E Go (sc8280xp): 64 at 10bits. */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 16, 0, 16 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("hi846", CameraSensorHelperHi846)
++
+ class CameraSensorHelperHm1246 : public CameraSensorHelper
+ {
+ public:
+-- 
+2.56.0
+
