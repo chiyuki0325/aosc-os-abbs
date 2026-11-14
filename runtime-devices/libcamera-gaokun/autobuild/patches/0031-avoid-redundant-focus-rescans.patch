@@ -1,0 +1,134 @@
+From b2aac50fc83f7750d0b2d3449f1eeb249e2a702b Mon Sep 17 00:00:00 2001
+From: Akisaira <akisaira@outlook.com>
+Date: Wed, 11 Nov 2026 21:25:33 +1100
+Subject: [PATCH 31/34] =?UTF-8?q?=E7=9B=B8=E6=9C=BA=EF=BC=9A=E5=AF=B9?=
+ =?UTF-8?q?=E7=84=A6=E5=8E=BB=E6=8E=89=E4=B8=A4=E5=A4=84=E5=A4=9A=E4=BD=99?=
+ =?UTF-8?q?=E7=9A=84=E9=87=8D=E6=89=AB=EF=BC=8C=E6=89=8B=E5=8A=A8=E5=AF=B9?=
+ =?UTF-8?q?=E7=84=A6=E4=B8=8D=E6=8E=A8=E5=88=B0=E8=A1=8C=E7=A8=8B=E4=B8=A4?=
+ =?UTF-8?q?=E7=AB=AF?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 变焦后取对比度基准：不在搜索时，默认区域随变焦立即换上，但管线里还有约4个按旧AfWindows下发的请求，它们的FocusFoM仍按旧窗口统计。暗处用FocusFoM打分时，旧窗口的帧被取作基准，两块窗口纹理差超过kRescanRel就会多扫一次（约1.6 s）。换区域后等kSettleFrames帧再取基准，与startScan()等新区域生效相同。梯度能量按交付画面打分，本来就不受影响。
+- 相位重扫的基准：最终位置那一帧的相位读数缺失（RAW没送到或那一帧不可信）时，基准取0，停在离相位零点几十码的对比度峰上时会多扫一次。改为按两侧相距不超过两个细扫步长的读数插值；夹不住时取最佳采样点的读数（抛物线最多挪半步）；它也没有读数时，这次不按相位重扫，只靠对比度。
+- 手动对焦与LENS_FOCUS_DISTANCE改按搜索范围kLensLow..kLensHigh换算：原来0屈光度（模板的默认值）对应码值0、最大值对应1023，镜头每次撞止位。
+
+模拟器复现：变焦跳档（增益12、录像、在途4帧）重扫次数从1降到0；最终位置相位读数缺失的场景从两次搜索降到一次。55个常规场景里，除两个手动对焦场景（R6）外，完整日志与修改前逐字节相同；随机事件压力测试（40个种子×3000帧，另一组每帧10%的相位读数不可信）最长扫描与修改前相同，没有卡在扫描状态。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported-from: gaokun-android f5f760a865fe870c7867dffdc2b6de795b4fc8b4
+Port-scope: AutoFocus and PhaseDetect only; preserve the AF history.
+Port-adaptation: Relocate the portable algorithms into qcom-ife/gaokun.
+---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.cpp    | 51 ++++++++++++-------
+ .../pipeline/qcom-ife/gaokun/AutoFocus.h      |  7 +--
+ 2 files changed, 38 insertions(+), 20 deletions(-)
+
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+index 9ad82a9..4ec9500 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+@@ -249,18 +249,26 @@ void AutoFocus::finishScan(bool byPhase)
+ 	if (lens_ && lens_->position() != bestPos_)
+ 		moveTo(bestPos_);
+ 	refScore_ = -1.0;
+-	/* 相位重扫的基准：这次搜索在最终位置量到的错位，没量到为 0（见 pdRef_） */
++	/*
++	 * 相位重扫的基准（见 pdRef_）：这次搜索在最终位置量到的错位；最终位置落在两个读数之间
++	 * （抛物线挪过）时按两侧最近的读数插值。夹不住（两侧读数相距超过两个细扫步长，或一侧
++	 * 没有读数）时取最佳采样点的读数，抛物线最多挪半步，偏差不大；它也没有读数时，这次不
++	 * 按相位重扫：拿 0 当基准，停在离相位零点几十码的对比度峰上时会多重扫一次。
++	 */
+ 	pdRef_ = 0.0;
+ 	if (byPhase) {
+-		const auto at = pdAt_.find(sampledBest);
+-		if (at != pdAt_.end()) {
++		const auto hi = pdAt_.lower_bound(bestPos_);
++		if (hi != pdAt_.end() && hi->first == bestPos_) {
++			pdRef_ = hi->second;
++		} else if (hi != pdAt_.end() && hi != pdAt_.begin() &&
++			   hi->first - std::prev(hi)->first <= 2 * kFineStep) {
++			const auto lo = std::prev(hi);
++			pdRef_ = lo->second + (hi->second - lo->second) * (bestPos_ - lo->first) /
++						      static_cast<double>(hi->first - lo->first);
++		} else if (const auto at = pdAt_.find(sampledBest); at != pdAt_.end()) {
+ 			pdRef_ = at->second;
+-			const int nb = bestPos_ > sampledBest ? sampledBest + kFineStep
+-							      : sampledBest - kFineStep;
+-			const auto nbAt = pdAt_.find(nb);
+-			if (bestPos_ != sampledBest && nbAt != pdAt_.end())
+-				pdRef_ += (nbAt->second - pdRef_) * (bestPos_ - sampledBest) /
+-					  static_cast<double>(nb - sampledBest);
++		} else {
++			pdRescanOk_ = false;
+ 		}
+ 	}
+ 	ALOGI("AF 搜索结束：最佳位置 %d 分数 %.1f（%s）共 %d 次移动",
+@@ -885,6 +893,11 @@ void AutoFocus::applyRegion(float x0, float y0, float x1, float y1, bool tap)
+ 		std::copy(region, region + 4, region_);
+ 		hasPendingDefault_ = false;
+ 		refScore_ = -1.0;
++		/*
++		 * FocusFoM 按请求给的窗口统计：在途的几帧还按旧窗口，等它们过去再取基准，
++		 * 否则两块窗口的纹理差超过 kRescanRel 时会多重扫一次。
++		 */
++		settle_ = std::max(settle_, kSettleFrames);
+ 		return;
+ 	}
+ 	std::copy(region, region + 4, region_);
+@@ -981,8 +994,9 @@ void AutoFocus::setManualFocus(float diopters)
+ 	std::lock_guard<std::mutex> lk(m_);
+ 	if (!lens_ || !lens_->usable())
+ 		return;
+-	const int lo = lens_->minPos();
+-	const int hi = lens_->maxPos();
++	/* 与搜索范围一致：低端以下镜头不动，高端到行程尽头会撞止位（见 kLensLow） */
++	const int lo = std::max(lens_->minPos(), kLensLow);
++	const int hi = std::min(lens_->maxPos(), kLensHigh);
+ 	if (hi <= lo)
+ 		return;
+ 	/* focusDistance() 的反函数 */
+@@ -1001,14 +1015,17 @@ float AutoFocus::focusDistance() const
+ 	std::lock_guard<std::mutex> lk(m_);
+ 	if (!lens_ || !lens_->usable())
+ 		return 0.0f;
+-	const int lo = lens_->minPos();
+-	const int hi = lens_->maxPos();
++	const int lo = std::max(lens_->minPos(), kLensLow);
++	const int hi = std::min(lens_->maxPos(), kLensHigh);
+ 	if (hi <= lo)
+ 		return 0.0f;
+-	/* 标称映射（UNCALIBRATED）：行程低端 = 无穷远(0 屈光度)，高端 = 最近。
+-	 * 声明为 UNCALIBRATED 后应用不该依赖它的绝对值，只要单调即可。 */
+-	return kMinFocusDiopters *
+-	       static_cast<float>(lens_->position() - lo) / static_cast<float>(hi - lo);
++	/*
++	 * 标称映射（UNCALIBRATED）：搜索范围的低端 = 无穷远（0 屈光度），高端 = 最近；范围外
++	 * （af.hold 钉住时可能）按端点报。声明为 UNCALIBRATED 后应用不该依赖它的绝对值，
++	 * 只要单调即可。
++	 */
++	const int pos = std::clamp(lens_->position(), lo, hi);
++	return kMinFocusDiopters * static_cast<float>(pos - lo) / static_cast<float>(hi - lo);
+ }
+ 
+ } /* namespace gaokun3 */
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+index 609f6dd..4fd9f5d 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+@@ -272,9 +272,10 @@ private:
+ 	 * 把镜头停在离相位零点几十码的对比度峰上，那里错位并不为零；拿 0 比，停在峰上时相位
+ 	 * 一直报失焦、一轮接一轮地重扫。
+ 	 * 取自把镜头放到这里的那次搜索：搜索中每个采样点量到的可信错位记在 pdAt_，
+-	 * finishScan() 取最终位置的值（抛物线挪到两点之间时线性插值）。不能等收敛后再量：
+-	 * 那时画面可能已经变了（转向、锁定期间重新构图），失焦的错位成了基准就不再重扫。
+-	 * 搜索没量到最终位置的错位时（没按相位收敛、被 START 打断）取 0。
++	 * finishScan() 取最终位置的值（在两个读数之间时线性插值，夹不住时取最佳采样点的值）。
++	 * 不能等收敛后再量：那时画面可能已经变了（转向、锁定期间重新构图），失焦的错位成了
++	 * 基准就不再重扫。按相位收敛却一个读数也用不上时，这次不按相位重扫（pdRescanOk_）；
++	 * 没按相位收敛、被 START 打断时取 0。
+ 	 */
+ 	double pdRef_ = 0.0;
+ 	std::map<int, double> pdAt_;     /* 这次搜索在各采样位置量到的可信错位 */

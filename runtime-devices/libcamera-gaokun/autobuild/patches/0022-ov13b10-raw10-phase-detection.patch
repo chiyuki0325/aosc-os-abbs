@@ -1,0 +1,369 @@
+From 6c4c8a46fe9b5a3633fac2d8c80243c5ec62c1d0 Mon Sep 17 00:00:00 2001
+From: Akisaira <akisaira@outlook.com>
+Date: Wed, 4 Nov 2026 00:26:24 +1100
+Subject: [PATCH 22/34] =?UTF-8?q?=E7=9B=B8=E6=9C=BA=EF=BC=9A=E5=90=8E?=
+ =?UTF-8?q?=E6=91=84=E6=8B=8D=E7=85=A7=E6=97=B6=E7=94=A8PD=E5=83=8F?=
+ =?UTF-8?q?=E7=B4=A0=E5=81=9A=E7=9B=B8=E4=BD=8D=E5=AF=B9=E7=84=A6?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+ov13b10在全尺寸模式下有遮挡式的相位检测（PD）像素：每32x32一块里16个，都在GRBG的B位置上，两两上下相隔4行，
+一组方向相反。在平板上用全尺寸RAW逐档量过：成对像素之间的横向错位随马达位置单调变化，在对比度峰值处过零，
+更远处饱和但方向不变。错位和马达位置的换算在峰值两侧不一样（标定时约300到650个马达单位对应16像素），也随场景变。
+这些位置是在libcamera的读出上量的：设备树里后摄安装方向是180°，libcamera读出时做了水平加垂直翻转。
+
+改为：
+- PhaseDetect.{h,cpp}：从CSI-2打包的10位RAW里只读这些PD像素，在AF区域内求两组成对像素沿横向的相关，
+  得到错位和可信度（峰值处的归一化相关）。
+- Session.cpp：后摄要全尺寸模式时（拍照），再向libcamera要一路全尺寸RAW流；它就是软件ISP的输入，不多拷贝。
+  每个libcamera请求带两路缓冲，完成时按流取，RAW映射后交给AutoFocus。只有SGRBG10_CSI2P、全尺寸时才用。
+- AutoFocus：有RAW时，搜索直接移到错位指向的位置（每单位先按300个马达单位算），移动后再量，错位小于0.06就结束，
+  最多4步；可信度低于0.5（没有纹理）或步数用完就退回对比度扫描。连续对焦时错位连续几帧超过0.15也重新搜索。
+  会话刚开始、第一帧RAW还没到时开始的搜索，在还没动过马达时会切到相位对焦。
+
+合并模式（只预览、录像）没有PD像素，仍然用对比度扫描。固定的换算系数和读出方向的检查在后面按审查修对焦的
+提交里改进。
+
+HAL在本地编译后，连同加了补丁的libcamera临时替换进平板的相机服务测过：拍照模式下点选对焦和连续对焦大多一次
+测量就判定合焦，需要移动时常常一步到位（例如511→341，约0.5秒），不再来回扫；没有RAW的那几次退回了对比度扫描。
+PD换算用电脑上的原型对同一批RAW核过，C++与原型结果一致。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported-from: gaokun-android ab4eab3da70ad64f9521fae9f94cdf2f183e4ff5
+Port-scope: AutoFocus and PhaseDetect only; preserve the AF history.
+Port-adaptation: Relocate the portable algorithms into qcom-ife/gaokun.
+Port-adaptation: Validate RAW10 stride and bound finite phase windows.
+---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.cpp    |  49 +++++++-
+ .../pipeline/qcom-ife/gaokun/AutoFocus.h      |  27 +++-
+ .../pipeline/qcom-ife/gaokun/PhaseDetect.cpp  | 117 ++++++++++++++++++
+ .../pipeline/qcom-ife/gaokun/PhaseDetect.h    |  40 ++++++
+ 4 files changed, 231 insertions(+), 2 deletions(-)
+ create mode 100644 src/libcamera/pipeline/qcom-ife/gaokun/PhaseDetect.cpp
+ create mode 100644 src/libcamera/pipeline/qcom-ife/gaokun/PhaseDetect.h
+
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+index 676d16d..c4d227d 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+@@ -128,6 +128,9 @@ void AutoFocus::startScan()
+ 	fineDone_ = false;
+ 	drops_ = 0;
+ 	samples_.clear();
++	phaseMode_ = havePhase_;
++	pdSteps_ = 0;
++	pdOff_ = 0;
+ 	/*
+ 	 * Coarse sweep over kLensLow..kLensHigh in kCoarseStep, from the end nearer
+ 	 * the lens; the fine sweep around the peak is generated when it ends.
+@@ -264,7 +267,8 @@ double AutoFocus::sharpness(const uint8_t *rgb, int w, int h)
+ 	return 1000.0 * lap / lum;
+ }
+ 
+-void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
++void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable,
++			const RawFrame *raw)
+ {
+ 	if (!rgb || w <= 0 || h <= 0)
+ 		return;
+@@ -272,6 +276,12 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 
+ 	std::lock_guard<std::mutex> lk(m_);
+ 
++	havePhase_ = raw != nullptr;
++	PhaseResult ph;
++	if (raw && mode_ != Mode::Off)
++		ph = measurePhase(*raw, region_[0], region_[1], region_[2], region_[3]);
++	const bool phaseOk = ph.valid && ph.confidence >= kPdMinConfidence;
++
+ 	/* 镜头状态描述【这一帧曝光时】的马达：上一帧我们刚发过移动指令，
+ 	 * 这一帧还没走到位 ⇒ MOVING；再下一帧起 STATIONARY。 */
+ 	lensState_ = justMoved_ ? ANDROID_LENS_STATE_MOVING : ANDROID_LENS_STATE_STATIONARY;
+@@ -390,6 +400,13 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 		 * 阈值 = max(相对 kRescanRel，绝对 kRescanAbs)：绝对下限挡住低分场景的噪声，
+ 		 * 也让 refScore_≈0（全平场景、或钉住后刚放开）时照样能触发。
+ 		 */
++		/* Out of focus by the PD disparity: search again. */
++		pdOff_ = phaseOk && std::fabs(ph.disparity) > kPdRescan ? pdOff_ + 1 : 0;
++		if (pdOff_ >= kRescanFrames) {
++			ALOGI("AF 相位显示失焦（错位 %+.3f），重新搜索", ph.disparity);
++			startScan();
++			return;
++		}
+ 		const double delta = std::fabs(score - refScore_);
+ 		if (delta > std::max(refScore_ * kRescanRel, kRescanAbs)) {
+ 			if (++stable_ >= kRescanFrames) {
+@@ -424,6 +441,36 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 		return;
+ 	}
+ 
++	/* Phase detection: go where the disparity points, then measure again.
++	 * A search started before the first RAW frame (session start) switches
++	 * to it as long as it has not sampled or moved yet. */
++	if (!phaseMode_ && havePhase_ && moves_ == 0 && samples_.empty())
++		phaseMode_ = true;
++	if (phaseMode_) {
++		const int lo = std::max(lens_->minPos(), kLensLow);
++		const int hi = std::min(lens_->maxPos(), kLensHigh);
++		if (phaseOk && pdSteps_ < kPdMaxSteps) {
++			const int target = std::clamp(
++				static_cast<int>(std::lround(cur - ph.disparity * kPdCodesPerUnit)), lo, hi);
++			ALOGI("AF 相位 pos=%d 错位=%+.3f 可信度=%.2f 分数=%.1f → %d", cur, ph.disparity,
++			      ph.confidence, score, target);
++			if (std::fabs(ph.disparity) <= kPdDone || target == cur) {
++				bestPos_ = cur;
++				bestScore_ = score;
++				finishScan();
++				return;
++			}
++			pdSteps_++;
++			moves_++;
++			if (!moveTo(target))
++				finishScan();
++			return;
++		}
++		ALOGI("AF 相位不可用（%s，可信度 %.2f），改用对比度扫描",
++		      phaseOk ? "步数用完" : "不可信", ph.confidence);
++		phaseMode_ = false;
++	}
++
+ 	/* 每个采样点都打一行（pos + 分数）——"马达到底动没动 / 焦点落在哪"的客观证据。 */
+ 	ALOGI("AF 采样 pos=%d 分数=%.1f（当前最佳 %d / %.1f）",
+ 	      cur, score, bestPos_, bestScore_);
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+index 8f61755..d309a32 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+@@ -31,6 +31,14 @@
+  * AF region: one region (ANDROID_CONTROL_AF_REGIONS, rear camera only). Its
+  * sharpness replaces that of the central 70% of the frame; a new region starts
+  * a new search.
++ *
++ * Phase detection: with the full-size RAW frame (full-size sensor mode only,
++ * see PhaseDetect.h) a search first moves straight to where the PD disparity
++ * points, kPdCodesPerUnit lens codes per unit, measuring again after each move,
++ * and ends when the disparity is below kPdDone. It falls back to the contrast
++ * sweep when the disparity is not trustworthy (featureless scene) or does not
++ * settle within kPdMaxSteps moves. In the continuous modes a disparity above
++ * kPdRescan also starts a new search.
+  */
+ #pragma once
+ 
+@@ -42,6 +50,7 @@
+ #include "AfPlatform.h"
+ 
+ #include "Lens.h"
++#include "PhaseDetect.h"
+ 
+ namespace gaokun3 {
+ 
+@@ -62,7 +71,8 @@ public:
+ 	 * ⚠️ 为什么必须等它：我们唯一的信号就是帧本身，AGC 还在爬的时候整帧的
+ 	 *    gamma/对比度都在变，锐度分数会跟着漂 —— 实测同一马达位置（1020）
+ 	 *   在 AGC 收敛前后能差 3 倍（612 → 211），那样的"曲线"里根本没有焦点信息。 */
+-	void onFrame(const uint8_t *rgb, int w, int h, bool sceneStable);
++	void onFrame(const uint8_t *rgb, int w, int h, bool sceneStable,
++		     const RawFrame *raw = nullptr);
+ 
+ 	/* AF region as fractions of the frame (x0, y0, x1, y1), or none: the
+ 	 * central 70%. A change starts a new search. */
+@@ -102,6 +112,17 @@ private:
+ 	static constexpr double kDropRatio = 0.75;
+ 	static constexpr int kDropPoints = 2;
+ 	static constexpr int kMaxMoves = 24;        /* 兜底：探测次数上限 */
++	/*
++	 * Phase detection. Calibration on a textured target at 30-50 cm
++	 * (experiments/rear-pdaf-20261103): the disparity is linear in the lens
++	 * position from 100 to 500 at about 300 codes per unit, zero at the
++	 * contrast peak, and saturates (keeping its sign) further out.
++	 */
++	static constexpr double kPdCodesPerUnit = 300.0;
++	static constexpr double kPdMinConfidence = 0.5;
++	static constexpr double kPdDone = 0.06;     /* about 18 codes */
++	static constexpr double kPdRescan = 0.15;   /* about 45 codes */
++	static constexpr int kPdMaxSteps = 4;
+ 	static constexpr double kMinScore = 20.0;   /* "这场景没法对焦"（白墙）的下限；
+ 						     ⚠️ 量纲随指标变（拉普拉斯/亮度）。实测本机
+ 						     标准卡场景：真峰 347、远端平坦区 33、
+@@ -139,6 +160,10 @@ private:
+ 	bool fineDone_ = false;
+ 	int drops_ = 0;                  /* coarse points in a row below kDropRatio of the peak */
+ 	std::map<int, double> samples_;  /* this search's (position, score) samples */
++	bool phaseMode_ = false;         /* this search follows the PD disparity */
++	bool havePhase_ = false;         /* the last frame came with a RAW frame */
++	int pdSteps_ = 0;
++	int pdOff_ = 0;                  /* frames in a row with the disparity above kPdRescan */
+ 	int moveTarget_ = -1;            /* where a stepped move is heading, -1 = none */
+ 	/* AF region in fractions of the frame; default the central 70%. */
+ 	float region_[4] = { 0.15f, 0.15f, 0.85f, 0.85f };
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/PhaseDetect.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/PhaseDetect.cpp
+new file mode 100644
+index 0000000..e8e8166
+--- /dev/null
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/PhaseDetect.cpp
+@@ -0,0 +1,117 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "PhaseDetect.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++
++namespace gaokun3 {
++
++namespace {
++
++constexpr int kBlock = 32;
++constexpr int kMaxShift = 8;    /* in 16 px samples: +-128 px */
++
++struct PdPair {
++	int top, bottom;     /* rows within the block */
++	int col[2];          /* columns within the block */
++	int sign;            /* orientation of the pair */
++};
++
++constexpr PdPair kPairs[] = {
++	{ 1, 5, { 10, 26 }, 1 },
++	{ 17, 21, { 10, 26 }, 1 },
++	{ 9, 13, { 2, 18 }, -1 },
++	{ 25, 29, { 2, 18 }, -1 },
++};
++
++/* One pixel of a CSI-2 packed 10-bit line: 4 pixels in 5 bytes, the fifth
++ * holding the two low bits of each. */
++inline int pixel(const uint8_t *line, int x)
++{
++	const uint8_t *g = line + (x >> 2) * 5;
++	const int i = x & 3;
++	return (g[i] << 2) | ((g[4] >> (2 * i)) & 3);
++}
++
++} /* namespace */
++
++PhaseResult measurePhase(const RawFrame &raw, float x0, float y0, float x1, float y1)
++{
++	PhaseResult res;
++	if (!raw.data || raw.width < 4 * kBlock || raw.height < 4 * kBlock ||
++	    raw.stride < (raw.width + 3) / 4 * 5 ||
++	    !std::isfinite(x0) || !std::isfinite(y0) ||
++	    !std::isfinite(x1) || !std::isfinite(y1))
++		return res;
++	x0 = std::clamp(x0, 0.0f, 1.0f);
++	y0 = std::clamp(y0, 0.0f, 1.0f);
++	x1 = std::clamp(x1, x0, 1.0f);
++	y1 = std::clamp(y1, y0, 1.0f);
++
++	const int bx0 = static_cast<int>(raw.width * x0) / kBlock;
++	const int bx1 = std::min(static_cast<int>(raw.width * x1) / kBlock, raw.width / kBlock);
++	const int by0 = static_cast<int>(raw.height * y0) / kBlock;
++	const int by1 = std::min(static_cast<int>(raw.height * y1) / kBlock, raw.height / kBlock);
++	const int n = 2 * (bx1 - bx0);
++	if (n <= 2 * kMaxShift || by1 <= by0)
++		return res;
++
++	std::array<double, 2 * kMaxShift + 1> corr{};
++	double norm = 0.0;
++	std::vector<double> a(n), b(n);
++
++	for (const PdPair &p : kPairs) {
++		for (int by = by0; by < by1; by++) {
++			const uint8_t *lt = raw.data + static_cast<size_t>(by * kBlock + p.top) * raw.stride;
++			const uint8_t *lb = raw.data + static_cast<size_t>(by * kBlock + p.bottom) * raw.stride;
++			double ma = 0.0, mb = 0.0;
++			for (int k = 0; k < n; k++) {
++				const int x = (bx0 + k / 2) * kBlock + p.col[k & 1];
++				a[k] = pixel(lt, x);
++				b[k] = pixel(lb, x);
++				ma += a[k];
++				mb += b[k];
++			}
++			ma /= n;
++			mb /= n;
++			double ea = 0.0, eb = 0.0;
++			for (int k = 0; k < n; k++) {
++				a[k] -= ma;
++				b[k] -= mb;
++				ea += a[k] * a[k];
++				eb += b[k] * b[k];
++			}
++			for (int s = -kMaxShift; s <= kMaxShift; s++) {
++				const int ss = s * p.sign;
++				double c = 0.0;
++				if (ss >= 0) {
++					for (int k = 0; k + ss < n; k++)
++						c += a[k] * b[k + ss];
++				} else {
++					for (int k = -ss; k < n; k++)
++						c += a[k] * b[k + ss];
++				}
++				corr[s + kMaxShift] += c;
++			}
++			norm += std::sqrt(ea * eb);
++		}
++	}
++	if (norm <= 0.0)
++		return res;
++
++	const int i = static_cast<int>(std::max_element(corr.begin(), corr.end()) - corr.begin());
++	double d = i - kMaxShift;
++	if (i > 0 && i < 2 * kMaxShift) {
++		const double den = corr[i - 1] - 2 * corr[i] + corr[i + 1];
++		if (den < 0)
++			d += 0.5 * (corr[i - 1] - corr[i + 1]) / den;
++	}
++	res.valid = i > 0 && i < 2 * kMaxShift;   /* a peak at the edge is out of range */
++	res.disparity = d;
++	res.confidence = corr[i] / norm;
++	return res;
++}
++
++} /* namespace gaokun3 */
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/PhaseDetect.h b/src/libcamera/pipeline/qcom-ife/gaokun/PhaseDetect.h
+new file mode 100644
+index 0000000..927d199
+--- /dev/null
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/PhaseDetect.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++/*
++ * gaokun3 camera HAL: phase detection from the rear ov13b10's PD pixels.
++ *
++ * The ov13b10 has shielded phase-detection pixels in its full-size mode only
++ * (the binned modes average them away): 16 per 32x32 block, all at the B sites
++ * of its GRBG pattern, in pairs four rows apart. Measured on this unit's RAW:
++ *   rows (1, 5) and (17, 21), columns 10 and 26: one orientation
++ *   rows (9, 13) and (25, 29), columns 2 and 18: the opposite one
++ * (block origin at the frame's top left, no flip). Along a pair of rows the two
++ * members see the scene shifted horizontally by an amount that grows with
++ * defocus and changes sign across focus.
++ */
++#pragma once
++
++#include <cstdint>
++
++namespace gaokun3 {
++
++struct RawFrame {
++	const uint8_t *data;   /* CSI-2 packed 10-bit Bayer */
++	int stride;            /* bytes per line */
++	int width, height;
++};
++
++struct PhaseResult {
++	bool valid = false;
++	/* Shift between the two members of the PD pairs, in units of 16 pixels
++	 * (the sampling step along a pair of rows). Positive: the lens has to move
++	 * to lower codes (towards infinity). */
++	double disparity = 0.0;
++	/* Normalised correlation at the peak, 0..1: how alike the two profiles
++	 * are. Low on featureless scenes. */
++	double confidence = 0.0;
++};
++
++/* Measure over the window x0..x1, y0..y1 given as fractions of the frame. */
++PhaseResult measurePhase(const RawFrame &raw, float x0, float y0, float x1, float y1);
++
++} /* namespace gaokun3 */

@@ -1,0 +1,345 @@
+From 75f38ddc5c0fcefc24740718538e451c902a9d89 Mon Sep 17 00:00:00 2001
+From: Akisaira <akisaira@outlook.com>
+Date: Tue, 3 Nov 2026 23:55:55 +1100
+Subject: [PATCH 21/34] =?UTF-8?q?=E7=9B=B8=E6=9C=BA=EF=BC=9A=E5=90=8E?=
+ =?UTF-8?q?=E6=91=84=E5=AF=B9=E7=84=A6=E7=BC=A9=E5=B0=8F=E6=89=AB=E6=8F=8F?=
+ =?UTF-8?q?=E8=8C=83=E5=9B=B4=E3=80=81=E8=B6=8A=E8=BF=87=E5=B3=B0=E5=80=BC?=
+ =?UTF-8?q?=E5=B0=B1=E5=81=9C=EF=BC=8C=E5=B9=B6=E6=94=AF=E6=8C=81=E7=82=B9?=
+ =?UTF-8?q?=E9=80=89=E5=AF=B9=E7=84=A6=E5=8C=BA=E5=9F=9F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+原来每次对焦都把0–1023整个行程粗扫9点、细扫5点，马达在两端撞到限位，能听到声音；连续对焦每次重扫都从头来一遍。
+在平板上用全尺寸RAW逐档量过：100以下马达根本不动（0和100的画面一样），30–50厘米的物体在300附近合焦。
+
+改为：
+- 只在100–900之间扫，从离马达近的一端开始，每100一档；连续两点低于峰值的75%就提前结束粗扫，
+  再在峰值两侧各25采一点，用三点抛物线定最终位置。
+- 每次移动最多150，长距离分几帧走完，不再一下跳过去。
+- 移动后等4帧再采样（原来3帧）：移动50以上时第3帧的清晰度常常还在上升。
+- 声明后摄支持一个AF区域（ANDROID_CONTROL_MAX_REGIONS的AF为1），按请求里的ANDROID_CONTROL_AF_REGIONS
+  只在该区域里算清晰度（至少取画面的10%），区域变化时连续对焦重新搜索。
+
+在平板上把本地编译的HAL临时替换进相机服务测过：Aperture拍照模式下点选对焦每次约1.4秒、移动7–8次，
+焦点跟随点击的位置。录像模式下的点选（Aperture同样会发对焦区域）到后面按审查修对焦的提交里才真正去扫。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported-from: gaokun-android f4759eb3d3ae54a95c0f46f09f439cc7229e1c9b
+Port-scope: AutoFocus and PhaseDetect only; preserve the AF history.
+Port-adaptation: Relocate the portable algorithms into qcom-ife/gaokun.
+---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.cpp    | 130 +++++++++++++++---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.h      |  44 +++++-
+ 2 files changed, 146 insertions(+), 28 deletions(-)
+
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+index 44eefe6..676d16d 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+@@ -126,12 +126,20 @@ void AutoFocus::startScan()
+ 	bestPos_ = lens_->position();
+ 	stable_ = 0;
+ 	fineDone_ = false;
+-	/* 粗扫 kCoarsePoints 点（含两端）覆盖整个行程；峰附近的细扫在粗扫结束后生成。 */
++	drops_ = 0;
++	samples_.clear();
++	/*
++	 * Coarse sweep over kLensLow..kLensHigh in kCoarseStep, from the end nearer
++	 * the lens; the fine sweep around the peak is generated when it ends.
++	 */
+ 	sweep_.clear();
+-	const int lo = lens_->minPos();
+-	const int hi = lens_->maxPos();
+-	for (int i = 0; i < kCoarsePoints; i++)
+-		sweep_.push_back(lo + (hi - lo) * i / (kCoarsePoints - 1));
++	const int lo = std::max(lens_->minPos(), kLensLow);
++	const int hi = std::min(lens_->maxPos(), kLensHigh);
++	for (int p = lo; p < hi; p += kCoarseStep)
++		sweep_.push_back(p);
++	sweep_.push_back(hi);
++	if (lens_->position() - lo > hi - lens_->position())
++		std::reverse(sweep_.begin(), sweep_.end());
+ 	sweepIdx_ = 0;
+ 	settle_ = kSettleFrames;   /* 起始位置也要等流水线把画面换过来再采第一个点 */
+ }
+@@ -144,11 +152,40 @@ bool AutoFocus::apply(int pos)
+ 	return true;
+ }
+ 
++/*
++ * The dw9714 moves straight to each code, so a long move lands hard. Go at most
++ * kMaxJump per frame; onFrame() continues the move and waits kSettleFrames
++ * once it arrives. Caller holds the lock.
++ */
++bool AutoFocus::moveTo(int pos)
++{
++	const int cur = lens_->position();
++	const int step = std::clamp(pos - cur, -kMaxJump, kMaxJump);
++	if (!apply(cur + step)) {
++		moveTarget_ = -1;
++		return false;
++	}
++	moveTarget_ = cur + step == pos ? -1 : pos;
++	settle_ = kSettleFrames;
++	return true;
++}
++
+ /* 调用者必须已持锁。 */
+ void AutoFocus::finishScan()
+ {
+ 	scanning_ = false;
+ 	converged_ = bestScore_ >= kMinScore;
++	/* Peak between samples: vertex of the parabola through the best sample
++	 * and its two neighbours kFineStep away, when both were sampled. */
++	const auto l = samples_.find(bestPos_ - kFineStep);
++	const auto r = samples_.find(bestPos_ + kFineStep);
++	if (converged_ && l != samples_.end() && r != samples_.end()) {
++		const double curv = l->second - 2 * bestScore_ + r->second;
++		if (curv < 0) {
++			const double off = std::clamp(0.5 * (l->second - r->second) / curv, -0.5, 0.5);
++			bestPos_ += static_cast<int>(std::lround(off * kFineStep));
++		}
++	}
+ 	stable_ = 0;
+ 	/*
+ 	 * 挪回最佳点之后，流水线里还有 kSettleFrames 帧是【细扫最后一个点】曝出来的。
+@@ -157,8 +194,8 @@ void AutoFocus::finishScan()
+ 	 * ⇒ 等流水线换过来，再把第一帧当"收敛后的基准分数"（refScore_），重扫只跟它比。
+ 	 */
+ 	settle_ = 0;
+-	if (lens_ && lens_->position() != bestPos_ && apply(bestPos_))
+-		settle_ = kSettleFrames;
++	if (lens_ && lens_->position() != bestPos_)
++		moveTo(bestPos_);
+ 	refScore_ = -1.0;
+ 	ALOGI("AF 搜索结束：最佳位置 %d 分数 %.1f（%s）共 %d 次移动",
+ 	      bestPos_, bestScore_, converged_ ? "已合焦" : "未合焦（场景对比度太低）",
+@@ -182,10 +219,10 @@ double AutoFocus::sharpness(const uint8_t *rgb, int w, int h)
+ 	 *   最后除以亮度总和：AGC 改变曝光/增益时分子分母同比例变化，分数不动
+ 	 *   —— 否则爬山会往"最亮"跑而不是往"最清晰"跑。
+ 	 */
+-	const int x0 = w * 15 / 100;
+-	const int x1 = w * 85 / 100;
+-	const int y0 = h * 15 / 100;
+-	const int y1 = h * 85 / 100;
++	const int x0 = static_cast<int>(w * region_[0]);
++	const int x1 = static_cast<int>(w * region_[2]);
++	const int y0 = static_cast<int>(h * region_[1]);
++	const int y1 = static_cast<int>(h * region_[3]);
+ 	const int gw = (x1 - x0) / kBlock;
+ 	const int gh = (y1 - y0) / kBlock;
+ 	if (gw < 3 || gh < 3)
+@@ -270,6 +307,7 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 			ALOGW("AF 被属性钉住：保持马达位置 %d，不再自动搜索", holdPos_);
+ 		hold_ = true;
+ 		scanning_ = false;
++		moveTarget_ = -1;
+ 		stableSeen_ = 0;
+ 		if (lens_->position() != holdPos_) {
+ 			if (lens_->setPosition(holdPos_)) {
+@@ -298,6 +336,12 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 	if (mode_ == Mode::Off)
+ 		return;
+ 
++	/* A stepped move continues every frame, whatever else is going on. */
++	if (moveTarget_ >= 0) {
++		moveTo(moveTarget_);
++		return;
++	}
++
+ 	if (!shouldScan()) {
+ 		scanning_ = false;
+ 		return;
+@@ -383,10 +427,19 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 	/* 每个采样点都打一行（pos + 分数）——"马达到底动没动 / 焦点落在哪"的客观证据。 */
+ 	ALOGI("AF 采样 pos=%d 分数=%.1f（当前最佳 %d / %.1f）",
+ 	      cur, score, bestPos_, bestScore_);
++	samples_[cur] = score;
+ 	if (score > bestScore_) {
+ 		bestScore_ = score;
+ 		bestPos_ = cur;
+ 	}
++	/* Past a clear peak: stop the coarse sweep early. */
++	if (!fineDone_) {
++		drops_ = bestScore_ >= kMinScore && score < bestScore_ * kDropRatio ? drops_ + 1 : 0;
++		if (drops_ >= kDropPoints) {
++			ALOGI("AF 粗扫提前结束：已越过峰值 %d / %.1f", bestPos_, bestScore_);
++			sweepIdx_ = static_cast<int>(sweep_.size());
++		}
++	}
+ 
+ 	/* 取下一个【与当前位置不同】的探测点；粗扫走完就转到峰附近的细扫。 */
+ 	while (true) {
+@@ -405,31 +458,64 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 		}
+ 		if (target >= 0) {
+ 			moves_++;
+-			if (!lens_->setPosition(target)) {
++			if (!moveTo(target))
+ 				finishScan();
+-				return;
+-			}
+-			settle_ = kSettleFrames;
+-			justMoved_ = true;
+ 			return;
+ 		}
+ 		if (fineDone_) {   /* 细扫也走完 → 收敛到最佳点 */
+ 			finishScan();
+ 			return;
+ 		}
+-		/* 粗扫结束：在最佳点附近细扫 ±2 格，格距 = 行程/32（≈32 步）。 */
+-		const int st = std::max((lens_->maxPos() - lens_->minPos()) / 32, 1);
++		/* Coarse sweep done: sample kFineStep on either side of the best
++		 * point, nearer side first; finishScan() fits a parabola through
++		 * the three. */
++		const int lo = std::max(lens_->minPos(), kLensLow);
++		const int hi = std::min(lens_->maxPos(), kLensHigh);
++		const int dir = lens_->position() >= bestPos_ ? 1 : -1;
+ 		sweep_.clear();
+-		for (int k = -2; k <= 2; k++) {
+-			const int p = bestPos_ + k * st;
+-			sweep_.push_back(std::clamp(p, lens_->minPos(), lens_->maxPos()));
++		for (int k : { 1, -1 }) {
++			const int p = std::clamp(bestPos_ + dir * k * kFineStep, lo, hi);
++			if (p != bestPos_)
++				sweep_.push_back(p);
+ 		}
+ 		sweepIdx_ = 0;
+ 		fineDone_ = true;
+-		ALOGI("AF 粗扫完成：最佳 %d 分数 %.1f → 细扫 ±%d", bestPos_, bestScore_, 2 * st);
++		ALOGI("AF 粗扫完成：最佳 %d 分数 %.1f → 细扫 ±%d", bestPos_, bestScore_, kFineStep);
+ 	}
+ }
+ 
++void AutoFocus::setRegion(float x0, float y0, float x1, float y1)
++{
++	/* At least 10% of the frame each way (so the grid has a few blocks),
++	 * centred on the request, moved inside the frame if needed. */
++	constexpr float kMin = 0.10f;
++	const float w = std::clamp(x1 - x0, kMin, 1.0f), h = std::clamp(y1 - y0, kMin, 1.0f);
++	const float left = std::clamp((x0 + x1 - w) / 2, 0.0f, 1.0f - w);
++	const float top = std::clamp((y0 + y1 - h) / 2, 0.0f, 1.0f - h);
++	const float region[4] = { left, top, left + w, top + h };
++
++	std::lock_guard<std::mutex> lk(m_);
++	if (std::equal(region, region + 4, region_))
++		return;
++	std::copy(region, region + 4, region_);
++	ALOGI("AF 区域 (%.2f,%.2f)-(%.2f,%.2f)", region_[0], region_[1], region_[2], region_[3]);
++	regionChanged();
++}
++
++void AutoFocus::clearRegion()
++{
++	setRegion(0.15f, 0.15f, 0.85f, 0.85f);
++}
++
++/* Caller holds the lock. In AUTO the app's next trigger searches the new
++ * region; the continuous modes search it now. */
++void AutoFocus::regionChanged()
++{
++	refScore_ = -1.0;
++	if ((mode_ == Mode::ContinuousPicture || mode_ == Mode::ContinuousVideo) && !triggered_)
++		startScan();
++}
++
+ uint8_t AutoFocus::afState() const
+ {
+ 	std::lock_guard<std::mutex> lk(m_);
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+index 859f95f..8f61755 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+@@ -13,17 +13,29 @@
+  *   亮度整体伸缩（AGC 换曝光/增益）时分子分母同比例变，比值不动 ——
+  *   否则"越亮越清晰"会把马达一路推到曝光最好而画面最糊的位置。
+  *
+- * ★ 搜索：**确定性扫描**（不是爬山）。粗扫 kCoarsePoints 点覆盖整个行程，
+- *   再在最高分点附近细扫 ±2 格；步长与帧率都允许这么做（行程 1024 步、
+- *   实测约 28 fps ⇒ 14 个探测点 ≈ 2 秒），换来的是"一定能找到全局峰"。
++ * ★ 搜索：**确定性扫描**（不是爬山）。按 kCoarseStep 粗扫搜索范围，
++ *   再在最高分点附近按 kFineStep 细扫。
+  *   ⚠️ 曾经用粗到细爬山，实测会卡死：起始点往一侧探到更差后反向，只是从
+  *   那一侧往回挪，峰在另一侧的整片区域从未被探索（收敛到 896/34.9，而真峰
+  *   在 320/347）。行程这么短、帧率这么高，没有理由用局部算法。
+  *   每个探测点的 (位置, 分数) 都会打进日志，标定与排障直接看日志。
++ *
++ * Search range and order: the sweep covers kLensLow..kLensHigh, not the whole
++ * travel. Below about 100 the lens does not move at all (it rests on its stop:
++ * identical frames at 0 and 100), and the ends are where it audibly hits the
++ * stops. The sweep starts from the end nearer the lens and stops early once
++ * the score has fallen well below its peak, so a scene in focus near where the
++ * lens already is costs a few points, not the whole range. Moves longer than
++ * kMaxJump go in steps, one per frame, rather than in one jump.
++ *
++ * AF region: one region (ANDROID_CONTROL_AF_REGIONS, rear camera only). Its
++ * sharpness replaces that of the central 70% of the frame; a new region starts
++ * a new search.
+  */
+ #pragma once
+ 
+ #include <cstdint>
++#include <map>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -52,6 +64,11 @@ public:
+ 	 *   在 AGC 收敛前后能差 3 倍（612 → 211），那样的"曲线"里根本没有焦点信息。 */
+ 	void onFrame(const uint8_t *rgb, int w, int h, bool sceneStable);
+ 
++	/* AF region as fractions of the frame (x0, y0, x1, y1), or none: the
++	 * central 70%. A change starts a new search. */
++	void setRegion(float x0, float y0, float x1, float y1);
++	void clearRegion();
++
+ 	/* 结果元数据。 */
+ 	uint8_t afState() const;
+ 	uint8_t lensState() const;
+@@ -69,12 +86,21 @@ private:
+ 	void startScan();
+ 	void finishScan();
+ 	bool apply(int pos);              /* 挪马达并记 justMoved_；失败返回 false */
++	bool moveTo(int pos);             /* apply() in steps of at most kMaxJump */
++	void regionChanged();
+ 
+ 	double sharpness(const uint8_t *rgb, int w, int h);
+ 
+ 	/* 搜索参数。 */
+-	/* 粗扫点数（含两端）：9 点 ⇒ 0,128,256,…,1023，覆盖整个行程。 */
+-	static constexpr int kCoarsePoints = 9;
++	/* Sweep range and steps (lens codes). */
++	static constexpr int kLensLow = 100;
++	static constexpr int kLensHigh = 900;
++	static constexpr int kCoarseStep = 100;
++	static constexpr int kFineStep = 25;
++	static constexpr int kMaxJump = 150;
++	/* Coarse sweep stops early after kDropPoints points below kDropRatio of the peak. */
++	static constexpr double kDropRatio = 0.75;
++	static constexpr int kDropPoints = 2;
+ 	static constexpr int kMaxMoves = 24;        /* 兜底：探测次数上限 */
+ 	static constexpr double kMinScore = 20.0;   /* "这场景没法对焦"（白墙）的下限；
+ 						     ⚠️ 量纲随指标变（拉普拉斯/亮度）。实测本机
+@@ -94,7 +120,8 @@ private:
+ 	static constexpr int kAvg = 4;
+ 	/* ⚠️ 流水线延迟：setPosition 之后相机流水线里还有 3–4 帧是旧位置曝的，
+ 	 * 立刻用下一帧的分数就等于把"位置"和"分数"错配。必须等几帧再采样。 */
+-	static constexpr int kSettleFrames = 3;
++	/* 4: after moves of 50 codes or more the score was often still rising on the third frame. */
++	static constexpr int kSettleFrames = 4;
+ 
+ 	Lens *lens_ = nullptr;
+ 
+@@ -110,6 +137,11 @@ private:
+ 	std::vector<int> sweep_;
+ 	int sweepIdx_ = 0;
+ 	bool fineDone_ = false;
++	int drops_ = 0;                  /* coarse points in a row below kDropRatio of the peak */
++	std::map<int, double> samples_;  /* this search's (position, score) samples */
++	int moveTarget_ = -1;            /* where a stepped move is heading, -1 = none */
++	/* AF region in fractions of the frame; default the central 70%. */
++	float region_[4] = { 0.15f, 0.15f, 0.85f, 0.85f };
+ 	/* ★ 调试口：`debug.gaokun3.camera.af.hold <pos>` 把马达钉在某个位置、不搜对焦。
+ 	 *   标定"这个马达到底动没动 / 焦点在哪"必须靠它 —— 自动搜索的曲线分不清
+ 	 *   "焦点变了"和"AGC 漂了"。置 -1 或空串恢复正常 AF（见 AutoFocus.cpp）。 */

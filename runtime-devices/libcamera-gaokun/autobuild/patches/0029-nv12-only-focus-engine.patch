@@ -1,0 +1,328 @@
+From 3fc07f69bca9d9e6ca77dfa9f69d46e2ed1f5a6e Mon Sep 17 00:00:00 2001
+From: Akisaira <akisaira@outlook.com>
+Date: Wed, 11 Nov 2026 18:09:05 +1100
+Subject: [PATCH 29/34] =?UTF-8?q?=E7=9B=B8=E6=9C=BA=EF=BC=9A=E5=88=A0?=
+ =?UTF-8?q?=E9=99=A4=E8=BD=AF=E4=BB=B6ISP=E8=B7=AF=E5=BE=84?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+libcamera只构建qcom-ife流水线与它的IPA，不再构建simple流水线与软件ISP，HAL里为软件ISP的RGB888画面写的路径都用不到了：
+
+- 配置流只要NV12。流水线不给NV12时，配置报错；Device不探测帧率与3A控制。
+- 删除RGB的交付与JPEG编码（RGB24转J420、ARGB缩放旋转、按像素块平均的缩略图）、照片的RGB ε滤波，以及软件ISP才有的RGB行宽检查与降噪门限。
+- 对焦删除块平均的拉普拉斯打分。分数只有梯度能量与FocusFoM两种，都是相对量纲，不再区分绝对门限kMinScore。打分来源选定之前的几帧照旧跳过。
+- 亮度采样直接取Y平面的均值，量程与原来相同。
+- 注释、README按只有硬件ISP的现状改写。
+
+硬件ISP路径的行为不变。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported-from: gaokun-android a247e80761e7453e66de09f8cc59c6629b28dc45
+Port-scope: AutoFocus and PhaseDetect only; preserve the AF history.
+Port-adaptation: Relocate the portable algorithms into qcom-ife/gaokun.
+---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.cpp    | 107 ++----------------
+ .../pipeline/qcom-ife/gaokun/AutoFocus.h      |  52 +++------
+ 2 files changed, 27 insertions(+), 132 deletions(-)
+
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+index abf7b8a..8035d50 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+@@ -6,16 +6,6 @@
+ 
+ namespace gaokun3 {
+ 
+-namespace {
+-
+-/* RGB24 取亮度，整数近似 0.25R + 0.5G + 0.25B（移位实现，避免每像素浮点）。 */
+-inline int lumaAt(const uint8_t *p)
+-{
+-	return (static_cast<int>(p[0]) + 2 * static_cast<int>(p[1]) + p[2]) >> 2;
+-}
+-
+-} /* namespace */
+-
+ void AutoFocus::attach(Lens *lens)
+ {
+ 	std::lock_guard<std::mutex> lk(m_);
+@@ -224,8 +214,6 @@ bool AutoFocus::moveTo(int pos)
+ /* 调用者必须已持锁。 */
+ bool AutoFocus::focusable(double best) const
+ {
+-	if (!hwMetric_)
+-		return best >= kMinScore;
+ 	if (samples_.size() < 2)
+ 		return false;
+ 	double lowest = best;
+@@ -238,7 +226,7 @@ bool AutoFocus::focusable(double best) const
+ void AutoFocus::finishScan(bool byPhase)
+ {
+ 	scanning_ = false;
+-	converged_ = (hwMetric_ && byPhase) || focusable(bestScore_);
++	converged_ = byPhase || focusable(bestScore_);
+ 	/* 峰在采样点之间：两侧相距 kFineStep 的点都采过时，取过最佳点和这两点的抛物线顶点。 */
+ 	const int sampledBest = bestPos_;
+ 	const auto l = samples_.find(bestPos_ - kFineStep);
+@@ -323,72 +311,8 @@ double AutoFocus::gradientEnergy(const uint8_t *y, int w, int h, int stride, con
+ 	return mean < 1.0 ? 0.0 : static_cast<double>(g) / n / (mean * mean) * 1e4;
+ }
+ 
+-double AutoFocus::sharpness(const uint8_t *pixels, int w, int h, int stride,
+-			    int bytesPerPixel, const float region[4])
+-{
+-	/*
+-	 * 指标 = 网格亮度图的拉普拉斯能量 / 亮度总和。
+-	 *
+-	 * ★ 两处都是踩过坑才定下来的：
+-	 *   ① 【块平均】而不是单点采样 —— 每格取 kAvg×kAvg 的平均。单像素带着
+-	 *      全部传感器噪声，而噪声在位置之间是随机的：早先"每 16 像素只取
+-	 *      1 个像素"的版本量出来的曲线被噪声主导（同一场景下 pos1023 的分数
+-	 *      反而高于 pos512，与眼睛看到的相反）。对焦模糊的尺度远大于 4 像素，
+-	 *      4×4 平均不会削掉对焦信息。
+-	 *   ② 【拉普拉斯】而不是原始梯度 —— 二阶导只留细节，压掉画面里的大块
+-	 *      明暗结构（黑白测试卡、灰阶梯那种大面积高对比会把一阶梯度吃满，
+-	 *      对焦信号被淹没）。
+-	 *   最后除以亮度总和：AGC 改变曝光/增益时分子分母同比例变化，分数不动
+-	 *   —— 否则爬山会往"最亮"跑而不是往"最清晰"跑。
+-	 */
+-	const int x0 = static_cast<int>(w * region[0]);
+-	const int x1 = static_cast<int>(w * region[2]);
+-	const int y0 = static_cast<int>(h * region[1]);
+-	const int y1 = static_cast<int>(h * region[3]);
+-	const int gw = (x1 - x0) / kBlock;
+-	const int gh = (y1 - y0) / kBlock;
+-	if (gw < 3 || gh < 3)
+-		return 0.0;
+-
+-	grid_.assign(static_cast<size_t>(gw) * gh, 0.0f);
+-
+-	const int off = kBlock / 2 - kAvg / 2;     /* 每格中心取的 kAvg×kAvg 小块 */
+-	for (int gy = 0; gy < gh; gy++) {
+-		const int cy = y0 + gy * kBlock + off;
+-		for (int gx = 0; gx < gw; gx++) {
+-			const int cx = x0 + gx * kBlock + off;
+-			uint32_t acc = 0;
+-			for (int j = 0; j < kAvg; j++) {
+-				const uint8_t *p = pixels + static_cast<size_t>(cy + j) * stride +
+-						   static_cast<size_t>(cx) * bytesPerPixel;
+-				/* RGB24 按 lumaAt() 折成亮度；NV12 的 Y 平面本身就是亮度 */
+-				for (int i = 0; i < kAvg; i++, p += bytesPerPixel)
+-					acc += static_cast<uint32_t>(bytesPerPixel == 3 ? lumaAt(p) : *p);
+-			}
+-			grid_[static_cast<size_t>(gy) * gw + gx] =
+-				static_cast<float>(acc) / static_cast<float>(kAvg * kAvg);
+-		}
+-	}
+-
+-	double lap = 0.0;
+-	double lum = 0.0;
+-	for (int gy = 1; gy < gh - 1; gy++) {
+-		for (int gx = 1; gx < gw - 1; gx++) {
+-			const size_t o = static_cast<size_t>(gy) * gw + gx;
+-			const float c = grid_[o];
+-			lap += std::fabs(4.0f * c - grid_[o - 1] - grid_[o + 1] -
+-					 grid_[o - gw] - grid_[o + gw]);
+-			lum += c;
+-		}
+-	}
+-	if (lum <= 0.0)
+-		return 0.0;
+-	return 1000.0 * lap / lum;
+-}
+-
+-void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, int bytesPerPixel,
+-			bool sceneStable, const RawFrame *raw, double hwScore, double gain,
+-			const float *view)
++void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, bool sceneStable,
++			const RawFrame *raw, double hwScore, double gain, const float *view)
+ {
+ 	if (!pixels || w <= 0 || h <= 0)
+ 		return;
+@@ -423,18 +347,14 @@ void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, int byt
+ 	 * 差分距离按登记过的视场（lastView_）取，不按这一帧：每边不到 kViewEps 的小幅变焦
+ 	 * 不算视场变化，d 却可能跳档、分数跟着跳。视场一变就跳过几帧、重取基准。
+ 	 */
+-	/* 增益高（暗处）用 FocusFoM，否则硬件 ISP 的 NV12 用梯度能量（见 AutoFocus.h） */
++	/* 增益高（暗处）且有 FocusFoM 时用它，否则用梯度能量（见 AutoFocus.h） */
+ 	if (gain >= kFoMGainOn)
+ 		highGain_ = true;
+ 	else if (gain <= kFoMGainOff)
+ 		highGain_ = false;
+-	const int source = bytesPerPixel == 1 && (hwScore < 0.0 || !highGain_) ? 2
+-			   : hwScore >= 0.0				   ? 1
+-									   : 0;
+-	const bool hw = source != 0;
+-	const double score = source == 1   ? hwScore
+-			     : source == 2 ? gradientEnergy(pixels, w, h, stride, imgRegion, viewW)
+-					   : sharpness(pixels, w, h, stride, bytesPerPixel, imgRegion);
++	const int source = hwScore >= 0.0 && highGain_ ? 1 : 2;
++	const double score =
++		source == 1 ? hwScore : gradientEnergy(pixels, w, h, stride, imgRegion, viewW);
+ 
+ 	std::lock_guard<std::mutex> lk(m_);
+ 
+@@ -463,11 +383,8 @@ void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, int byt
+ 			return;
+ 		otherSource_ = 0;
+ 		scoreSource_ = source;
+-		hwMetric_ = hw;
+-		ALOGI("AF score source: %s",
+-		      source == 1   ? "hardware focus statistics (FocusFoM)"
+-		      : source == 2 ? "luma gradient energy of the AF region"
+-				    : "Laplacian energy of the frame luma");
++		ALOGI("AF score source: %s", source == 1 ? "hardware focus statistics (FocusFoM)"
++							 : "luma gradient energy of the AF region");
+ 		refScore_ = -1.0;
+ 		if (scanning_) {
+ 			/* 重新搜索仍是点按的那一次：保留点按标记（startScan() 会清掉），照常精调 */
+@@ -481,7 +398,7 @@ void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, int byt
+ 	}
+ 
+ 	/*
+-	 * IFE 变焦改变了打分画面的视场：梯度能量、拉普拉斯换了画面，不能和之前的分数比
++	 * IFE 变焦改变了打分画面的视场：梯度能量换了画面，不能和之前的分数比
+ 	 * （FocusFoM 按整个视场统计，不受影响）。不在搜索时重取基准（变焦本身不触发重扫）；
+ 	 * 在搜索时等视场连续 kViewSettleFrames 帧不变后重新开始这次搜索，保留点按标记。
+ 	 */
+@@ -645,7 +562,7 @@ void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, int byt
+ 		 *   变差（被摄物移动/换景）—— 旧实现只看这一个方向，而且是跟【扫描时】的峰值比；
+ 		 *   变好（比如对着白墙收敛成"未合焦"、分数 15，再转向有纹理的物体：失焦的新物体
+ 		 *   分数照样高于 0.7×15，旧实现永远不重扫，停在 PASSIVE_UNFOCUSED）。
+-		 * 阈值 = max(相对 kRescanRel，绝对 kRescanAbs)：绝对下限挡住低分场景的噪声，
++		 * 阈值 = max(相对 kRescanRel，绝对 kHwFloor)：绝对下限挡住低分场景的噪声，
+ 		 * 也让 refScore_≈0（全平场景、或钉住后刚放开）时照样能触发。
+ 		 */
+ 		/*
+@@ -661,7 +578,7 @@ void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, int byt
+ 			return;
+ 		}
+ 		const double delta = std::fabs(score - refScore_);
+-		if (delta > std::max(refScore_ * kRescanRel, hwMetric_ ? kHwFloor : kRescanAbs)) {
++		if (delta > std::max(refScore_ * kRescanRel, kHwFloor)) {
+ 			if (++stable_ >= kRescanFrames) {
+ 				ALOGI("AF 画面变化（基准 %.1f → %.1f），重新搜索", refScore_, score);
+ 				startScan();
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+index 174ccdc..609f6dd 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+@@ -2,15 +2,11 @@
+ /*
+  * gaokun3 相机 HAL —— 自动对焦（对比度检测 CDAF，全尺寸模式下加相位检测）。
+  *
+- * ★ 软件 ISP（simple pipeline + softisp）没有 AF 统计：内核只把马达当 v4l2 子设备
+- *   暴露，它的 IPA 只有 AGC/AWB。所以信号由 HAL 自己算：【帧本身的清晰度】（任何模式），
+- *   以及全尺寸 RAW 里 ov13b10 的 PD 像素算出的相位错位（见下面 Phase detection 一段）。
+- *   硬件 ISP（qcom-ife）单 IFE 的模式里，libcamera 报 IFE 对焦统计算出的 FocusFoM，
+- *   用它代替帧本身的清晰度（见 onFrame()）；双 IFE 的全尺寸模式没有，仍用帧本身。
++ * ★ 信号：马达是内核暴露的 v4l2 子设备（dw9714），由 HAL 自己搜索。清晰度分数取 AF 区域里
++ *   亮度的梯度能量，或者 libcamera 从 IFE 对焦统计算出的 FocusFoM（见 onFrame()）；全尺寸
++ *   模式下另有 RAW 里 ov13b10 的 PD 像素算出的相位错位（见下面 Phase detection 一段）。
+  *
+- * ★ 判据（与曝光无关）：
+- *   降采样亮度网格的拉普拉斯能量 / 亮度总和，再乘 1000（见 sharpness()）。
+- *   亮度整体伸缩（AGC 换曝光/增益）时分子分母同比例变，比值不动 ——
++ * ★ 判据与曝光无关：梯度能量除以亮度均值的平方，AGC 换曝光、增益时比值不动 ——
+  *   否则"越亮越清晰"会把马达一路推到曝光最好而画面最糊的位置。
+  *
+  * ★ 搜索：**确定性扫描**（不是爬山）。按 kCoarseStep 粗扫搜索范围，
+@@ -77,8 +73,7 @@ public:
+ 	/* ANDROID_CONTROL_AF_TRIGGER_*；START 起一次单次对焦，CANCEL 取消锁定。 */
+ 	void trigger(uint8_t androidAfTrigger);
+ 
+-	/* 喂一帧（libcamera 的输出，srcWidth_×srcHeight_，行宽 stride 字节）：
+-	 * bytesPerPixel 为 3 时是软件 ISP 的 RGB24，为 1 时是硬件 ISP 输出的 NV12 的 Y 平面。
++	/* 喂一帧（libcamera 输出的 NV12 的 Y 平面，w×h，行宽 stride 字节）。
+ 	 * sceneStable：AE 是否已经收敛（由会话按"连续 N 帧亮度稳定"给出）。
+ 	 * ⚠️ 为什么必须等它：我们唯一的信号就是帧本身，AGC 还在爬的时候整帧的
+ 	 *    gamma/对比度都在变，锐度分数会跟着漂 —— 实测同一马达位置（1020）
+@@ -89,12 +84,10 @@ public:
+ 	 *   增益高（≥ kFoMGainOn，回到 ≤ kFoMGainOff 才换回）且有 FocusFoM 时用 hwScore，
+ 	 *   即硬件 ISP 对焦统计在 AF 区域上算出的 FocusFoM。11-10 逐点钉住马达实测：亮处
+ 	 *   文字上梯度能量偏离峰 20 码低 7–9%，FocusFoM 只低 2–3%；暗处（ISO 1550）白墙上
+-	 *   没有焦点信号，梯度能量被噪声主导，画面一变就跳 2–3 倍，FocusFoM 约 1.4 倍。
+-	 *   原来的块平均拉普拉斯（sharpness()）对文字只差约 5%，块平均把细节平均掉了。
+-	 * - 软件 ISP 的 RGB：块平均的拉普拉斯能量（sharpness()）。
+-	 * 前两种量纲不同，离焦时也有一层噪声的底，所以“可对焦”指峰值至少是最低采样点（不低
+-	 * 于 kHwFloor）的 kHwMinRise 倍，而不是高于 kMinScore；重扫按相对变化，绝对下限为
+-	 * kHwFloor。连续 kHwSourceFrames 帧换了来源才切换并重新搜索，偶尔一帧缺统计只跳过
++	 *   没有焦点信号，梯度能量被噪声主导，画面一变就跳 2–3 倍，FocusFoM 约 1.4 倍。块平均
++	 *   的拉普拉斯对文字只差约 5%（块平均把细节平均掉了），不用。
++	 * 两种量纲不同，离焦时也有一层噪声的底，所以“可对焦”指峰值至少是最低采样点（不低于
++	 * kHwFloor）的 kHwMinRise 倍；重扫按相对变化，绝对下限为 kHwFloor。连续 kHwSourceFrames 帧换了来源才切换并重新搜索，偶尔一帧缺统计只跳过
+ 	 * 那一帧。
+ 	 */
+ 	/*
+@@ -102,9 +95,9 @@ public:
+ 	 * IFE 变焦时显示路径只显示视场里的一块，AF 区域（按整个视场给）在打分前换算到这幅
+ 	 * 画面上；相位（RAW）与 FocusFoM 按整个视场，不受影响。
+ 	 */
+-	void onFrame(const uint8_t *pixels, int w, int h, int stride, int bytesPerPixel,
+-		     bool sceneStable, const RawFrame *raw = nullptr, double hwScore = -1.0,
+-		     double gain = 1.0, const float *view = nullptr);
++	void onFrame(const uint8_t *pixels, int w, int h, int stride, bool sceneStable,
++		     const RawFrame *raw = nullptr, double hwScore = -1.0, double gain = 1.0,
++		     const float *view = nullptr);
+ 
+ 	/* AF region as fractions of the frame (x0, y0, x1, y1), or none: the
+ 	 * central 70%. A change starts a new search. */
+@@ -156,8 +149,6 @@ private:
+ 	void regionChanged(bool tap);
+ 	void applyRegion(float x0, float y0, float x1, float y1, bool tap);
+ 
+-	double sharpness(const uint8_t *pixels, int w, int h, int stride, int bytesPerPixel,
+-			 const float region[4]);
+ 	/* viewW：画面宽度占整个视场的比例（IFE 变焦时 < 1），差分距离按整个视场的等效宽度取 */
+ 	static double gradientEnergy(const uint8_t *y, int w, int h, int stride,
+ 				     const float region[4], double viewW = 1.0);
+@@ -229,15 +220,9 @@ private:
+ 	static constexpr double kFoMGainOff = 6.0;
+ 	/* gradientEnergy() 在 AF 区域里最多抽这么多个样本（全尺寸画面也不到 1 ms） */
+ 	static constexpr long kGradSamples = 100000;
+-	static constexpr double kMinScore = 20.0;   /* "这场景没法对焦"（白墙）的下限；
+-						     ⚠️ 量纲随指标变（拉普拉斯/亮度）。实测本机
+-						     标准卡场景：真峰 347、远端平坦区 33、
+-						     近端 87 ⇒ 取 20 能把"平坦低分平台"
+-						     判成未合焦。要按实测再校准。 */
+-	/* 连续模式重扫：相对收敛后基准分数变化超过 30%（涨跌都算），且至少 kRescanAbs，
+-	 * 连续 kRescanFrames 帧。绝对下限 = kMinScore/2，挡住低分场景里的噪声。 */
++	/* 连续模式重扫：相对收敛后基准分数变化超过 30%（涨跌都算），且至少 kHwFloor，
++	 * 连续 kRescanFrames 帧。 */
+ 	static constexpr double kRescanRel = 0.30;
+-	static constexpr double kRescanAbs = kMinScore / 2;
+ 	static constexpr int kRescanFrames = 4;
+ 	/*
+ 	 * Requests after a START in a continuous mode within which a switch to AUTO
+@@ -248,11 +233,6 @@ private:
+ 	 */
+ 	static constexpr int kStartCarryRequests = 3;
+ 	static constexpr float kMinFocusDiopters = 10.0f;  /* 与 Metadata.cpp 声明一致 */
+-	/* 降采样：网格步长 16 像素、每格内部再 4×4 平均。
+-	 * ⚠️ 曾经是"每 16 像素只取 1 个像素"，那样单像素噪声全进来 —— 实测噪声
+-	 * 比细节还大，曲线被噪声主导（同一场景 1023 的分数反而高于 512）。 */
+-	static constexpr int kBlock = 16;
+-	static constexpr int kAvg = 4;
+ 	/* ⚠️ 流水线延迟：setPosition 之后相机流水线里还有 3–4 帧是旧位置曝的，
+ 	 * 立刻用下一帧的分数就等于把"位置"和"分数"错配。必须等几帧再采样。 */
+ 	/* 4: after moves of 50 codes or more the score was often still rising on the third frame. */
+@@ -319,8 +299,7 @@ private:
+ 	int pdDonePos_ = -1;             /* 相位判定合焦的位置，-1 = 没有 */
+ 	int moveTarget_ = -1;            /* where a stepped move is heading, -1 = none */
+ 	int manualPos_ = -1;             /* AF 模式 OFF 时要求的镜头位置，-1 = 无 */
+-	bool hwMetric_ = false;          /* 分数是相对量纲的（FocusFoM 或梯度能量） */
+-	int scoreSource_ = 0;            /* 0 拉普拉斯，1 FocusFoM，2 梯度能量 */
++	int scoreSource_ = 0;            /* 0 还没定，1 FocusFoM，2 梯度能量 */
+ 	bool highGain_ = false;          /* 增益高：有 FocusFoM 时用它 */
+ 	int otherSource_ = 0;            /* 连续几帧的分数来自另一种来源 */
+ 	/* AF region in fractions of the frame; default the central 70%. */
+@@ -333,7 +312,6 @@ private:
+ 	int holdPos_ = -1;
+ 	int stableSeen_ = 0;
+ 	int settle_ = 0;                 /* 还要等几帧才能采信这一帧的分数 */
+-	std::vector<float> grid_;        /* 降采样后的亮度网格（复用，避免每帧分配） */
+ 	int moves_ = 0;
+ 	double bestScore_ = 0.0;
+ 	int bestPos_ = 0;

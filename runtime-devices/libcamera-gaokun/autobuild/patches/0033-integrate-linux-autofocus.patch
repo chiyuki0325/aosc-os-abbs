@@ -1,0 +1,1144 @@
+From 84991e129f50aa2f69d59ab531a9e7f25bdc0053 Mon Sep 17 00:00:00 2001
+From: Kirikaze Chiyuki <me@chyk.ink>
+Date: Sat, 14 Nov 2026 11:10:29 +0800
+Subject: [PATCH 33/34] libcamera: qcom-ife: integrate Gaokun contrast and
+ phase autofocus
+
+Connect the source autofocus algorithms to the associated CameraLens and the standard libcamera controls. Consume initial controls, use matched NV12/RAW/statistics, synchronize DMA-BUF CPU reads and provide optional internal RAW without changing binned modes. Keep Android-specific trigger values private, implement libcamera pause semantics, and stop writes after a lens error.
+
+Linux integration for gaokun-android af9b6aab43941e6ac6b5e2b8b7146cba600b2536. No Android HAL, JPEG, flash or postprocessing is imported. Four-frame settling and nominal lens-distance mapping require hardware calibration.
+---
+ src/ipa/qcom-ife/qcom-ife.cpp                 |   6 +-
+ src/libcamera/pipeline/qcom-ife/focus.cpp     | 326 ++++++++++++++++++
+ src/libcamera/pipeline/qcom-ife/focus.h       |  57 +++
+ .../pipeline/qcom-ife/gaokun/AutoFocus.cpp    | 103 +++---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.h      |  10 +-
+ .../pipeline/qcom-ife/gaokun/README.md        |  73 ++++
+ src/libcamera/pipeline/qcom-ife/meson.build   |   3 +
+ src/libcamera/pipeline/qcom-ife/qcom_ife.cpp  | 149 +++++++-
+ 8 files changed, 658 insertions(+), 69 deletions(-)
+ create mode 100644 src/libcamera/pipeline/qcom-ife/focus.cpp
+ create mode 100644 src/libcamera/pipeline/qcom-ife/focus.h
+ create mode 100644 src/libcamera/pipeline/qcom-ife/gaokun/README.md
+
+diff --git a/src/ipa/qcom-ife/qcom-ife.cpp b/src/ipa/qcom-ife/qcom-ife.cpp
+index 1cb8480..9ea7aa1 100644
+--- a/src/ipa/qcom-ife/qcom-ife.cpp
++++ b/src/ipa/qcom-ife/qcom-ife.cpp
+@@ -157,9 +157,13 @@ void IPAQcomIfe::setControls(const IPAFrameContext &frameContext)
+ 					      frameContext.agc.vblank));
+ }
+ 
+-void IPAQcomIfe::start([[maybe_unused]] const ControlList &controls,
++void IPAQcomIfe::start(const ControlList &controls,
+ 		       StartResult *result)
+ {
++	IPAFrameContext initial{};
++	for (const auto &algorithm : algorithms())
++		algorithm->queueRequest(context_, 0, initial, controls);
++
+ 	/* The hardware is reset when streaming starts. */
+ 	context_.activeState.initialParams = true;
+ 
+diff --git a/src/libcamera/pipeline/qcom-ife/focus.cpp b/src/libcamera/pipeline/qcom-ife/focus.cpp
+new file mode 100644
+index 0000000..e5b68e3
+--- /dev/null
++++ b/src/libcamera/pipeline/qcom-ife/focus.cpp
+@@ -0,0 +1,326 @@
++#include "focus.h"
++
++#include <algorithm>
++#include <cmath>
++#include <set>
++#include <sys/ioctl.h>
++
++#include <linux/dma-buf.h>
++#include <linux/v4l2-controls.h>
++
++#include <libcamera/control_ids.h>
++#include <libcamera/formats.h>
++#include <libcamera/framebuffer.h>
++
++#include "libcamera/internal/camera_lens.h"
++#include "libcamera/internal/camera_sensor.h"
++#include "libcamera/internal/mapped_framebuffer.h"
++
++namespace libcamera {
++
++namespace {
++
++class CpuRead
++{
++public:
++	explicit CpuRead(FrameBuffer *buffer)
++		: valid_(buffer)
++	{
++		if (!buffer)
++			return;
++		for (const auto &plane : buffer->planes()) {
++			int descriptor = plane.fd.get();
++			if (descriptors_.contains(descriptor))
++				continue;
++			dma_buf_sync sync{ DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
++			if (ioctl(descriptor, DMA_BUF_IOCTL_SYNC, &sync)) {
++				valid_ = false;
++				break;
++			}
++			descriptors_.insert(descriptor);
++		}
++	}
++
++	~CpuRead()
++	{
++		for (int descriptor : descriptors_) {
++			dma_buf_sync sync{ DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
++			ioctl(descriptor, DMA_BUF_IOCTL_SYNC, &sync);
++		}
++	}
++
++	bool valid() const { return valid_; }
++
++private:
++	std::set<int> descriptors_;
++	bool valid_;
++};
++
++}
++
++void QcomIfeFocus::init(CameraSensor *sensor)
++{
++	CameraLens *lens = sensor->focusLens();
++	if (!lens || sensor->model() != "ov13b10" || lens->model() != "dw9714")
++		return;
++
++	const auto &controls = lens->controls();
++	auto info = controls.find(V4L2_CID_FOCUS_ABSOLUTE);
++	if (info == controls.end())
++		return;
++
++	lens_.attach([lens](int position) { return lens->setFocusPosition(position); },
++		     info->second.min().get<int32_t>(), info->second.max().get<int32_t>(),
++		     info->second.def().get<int32_t>());
++}
++
++void QcomIfeFocus::addControls(ControlInfoMap::Map &ctrls) const
++{
++	if (!lens_.available())
++		return;
++
++	ctrls[&controls::AfMode] = ControlInfo(controls::AfModeValues);
++	ctrls[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++	ctrls[&controls::AfPause] = ControlInfo(controls::AfPauseValues);
++	ctrls[&controls::AfState] = ControlInfo(controls::AfStateValues);
++	ctrls[&controls::AfPauseState] = ControlInfo(controls::AfPauseStateValues);
++	ctrls[&controls::LensPosition] = ControlInfo(0.0f, 10.0f, 1.0f);
++}
++
++void QcomIfeFocus::configure(const Rectangle &analogCrop, const Rectangle &view,
++			    bool phase, const Size &rawSize, unsigned int rawStride)
++{
++	analogCrop_ = analogCrop;
++	view_ = view;
++	phase_ = phase;
++	rawSize_ = rawSize;
++	rawStride_ = rawStride;
++}
++
++void QcomIfeFocus::start(const ControlList &controls)
++{
++	if (!lens_.available())
++		return;
++	lens_.reset();
++	af_ = std::make_unique<gaokun3::AutoFocus>();
++	af_->attach(&lens_);
++	af_->setPhaseAvailable(phase_);
++	mode_ = controls::AfModeManual;
++	metering_ = controls::AfMeteringAuto;
++	window_ = {};
++	lastExposure_ = 0.0;
++	stableFrames_ = 0;
++	applyControls(controls);
++	queuedMetering_ = metering_;
++	queuedWindow_ = window_;
++	if (mode_ == controls::AfModeManual) {
++		if (const auto position = controls.get(controls::LensPosition);
++		    position && std::isfinite(*position)) {
++			float fraction = std::clamp(*position / 10.0f, 0.0f, 1.0f);
++			int target = lens_.minPos() +
++				     std::lround(fraction * (lens_.maxPos() - lens_.minPos()));
++			lens_.setPosition(lens_.position() +
++					  std::clamp(target - lens_.position(), -150, 150));
++		}
++	}
++}
++
++void QcomIfeFocus::stop()
++{
++	af_.reset();
++}
++
++ControlList QcomIfeFocus::ipaControls(const ControlList &controls, const Rectangle &view)
++{
++	ControlList result = controls;
++	if (!af_)
++		return result;
++	if (const auto metering = controls.get(controls::AfMetering))
++		queuedMetering_ = *metering;
++	if (const auto windows = controls.get(controls::AfWindows)) {
++		queuedWindow_ = {};
++		for (const auto &window : *windows) {
++			if (window.width && window.height) {
++				queuedWindow_ = window;
++				break;
++			}
++		}
++	}
++	Rectangle window = queuedMetering_ == controls::AfMeteringWindows
++				   ? queuedWindow_.boundedTo(analogCrop_) : Rectangle{};
++	if (window.isNull())
++		window = Rectangle(view.x + view.width * 15 / 100,
++				   view.y + view.height * 15 / 100,
++				   view.width * 70 / 100, view.height * 70 / 100);
++	result.set(controls::AfMetering, controls::AfMeteringWindows);
++	result.set(controls::AfWindows, { window });
++	return result;
++}
++
++void QcomIfeFocus::recover()
++{
++	lastExposure_ = 0.0;
++	stableFrames_ = 0;
++	if (!af_)
++		return;
++	if (mode_ == controls::AfModeAuto)
++		af_->trigger(gaokun3::ANDROID_CONTROL_AF_TRIGGER_CANCEL);
++	else if (mode_ == controls::AfModeContinuous &&
++		 af_->pauseState() == controls::AfPauseStateRunning) {
++		af_->setMode(gaokun3::ANDROID_CONTROL_AF_MODE_OFF);
++		af_->setMode(gaokun3::ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++	}
++}
++
++void QcomIfeFocus::applyControls(const ControlList &ctrls)
++{
++	if (const auto mode = ctrls.get(controls::AfMode)) {
++		if (*mode != mode_) {
++			af_->setMode(gaokun3::ANDROID_CONTROL_AF_MODE_OFF);
++			mode_ = *mode;
++		}
++	}
++	af_->setMode(mode_ == controls::AfModeContinuous
++			     ? gaokun3::ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE
++		     : mode_ == controls::AfModeAuto ? gaokun3::ANDROID_CONTROL_AF_MODE_AUTO
++						 : gaokun3::ANDROID_CONTROL_AF_MODE_OFF);
++
++	if (const auto metering = ctrls.get(controls::AfMetering))
++		metering_ = *metering;
++	if (const auto windows = ctrls.get(controls::AfWindows)) {
++		window_ = {};
++		for (const Rectangle &window : *windows) {
++			if (window.width && window.height) {
++				window_ = window;
++				break;
++			}
++		}
++	}
++
++	auto fractions = [&](const Rectangle &rect, float output[4]) {
++		output[0] = static_cast<float>(rect.x - analogCrop_.x) / analogCrop_.width;
++		output[1] = static_cast<float>(rect.y - analogCrop_.y) / analogCrop_.height;
++		output[2] = output[0] + static_cast<float>(rect.width) / analogCrop_.width;
++		output[3] = output[1] + static_cast<float>(rect.height) / analogCrop_.height;
++	};
++
++	if (!analogCrop_.isNull()) {
++		Rectangle window = metering_ == controls::AfMeteringWindows
++					 ? window_.boundedTo(analogCrop_) : Rectangle{};
++		float region[4];
++		if (!window.isNull()) {
++			fractions(window, region);
++			af_->setRegion(region[0], region[1], region[2], region[3]);
++		} else {
++			fractions(view_, region);
++			af_->clearRegion(region[0], region[1], region[2], region[3]);
++		}
++	}
++
++	if (mode_ == controls::AfModeManual) {
++		if (const auto position = ctrls.get(controls::LensPosition);
++		    position && std::isfinite(*position))
++			af_->setManualFocus(*position);
++	} else if (mode_ == controls::AfModeAuto) {
++		if (const auto trigger = ctrls.get(controls::AfTrigger))
++			af_->trigger(*trigger == controls::AfTriggerStart
++					     ? gaokun3::ANDROID_CONTROL_AF_TRIGGER_START
++					     : gaokun3::ANDROID_CONTROL_AF_TRIGGER_CANCEL);
++	} else if (const auto pause = ctrls.get(controls::AfPause)) {
++		if (*pause == controls::AfPauseResume)
++			af_->resume();
++		else
++			af_->pause(*pause == controls::AfPauseImmediate);
++	}
++}
++
++void QcomIfeFocus::report(ControlList &metadata, float position) const
++{
++	int state = controls::AfStateIdle;
++	switch (af_->afState()) {
++	case gaokun3::ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN:
++	case gaokun3::ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN:
++		state = controls::AfStateScanning;
++		break;
++	case gaokun3::ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED:
++	case gaokun3::ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED:
++		state = controls::AfStateFocused;
++		break;
++	case gaokun3::ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED:
++	case gaokun3::ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED:
++		state = controls::AfStateFailed;
++		break;
++	}
++	if (lens_.failed())
++		state = mode_ == controls::AfModeManual ? controls::AfStateIdle
++						      : controls::AfStateFailed;
++	metadata.set(controls::AfMode, mode_);
++	metadata.set(controls::AfState, state);
++	metadata.set(controls::AfPauseState, af_->pauseState());
++	metadata.set(controls::LensPosition, position);
++}
++
++void QcomIfeFocus::process(const ControlList &controls, ControlList &metadata,
++			  FrameBuffer *image, const StreamConfiguration *config,
++			  FrameBuffer *raw, const Rectangle &view)
++{
++	if (!af_)
++		return;
++	view_ = view;
++	applyControls(controls);
++	const int capturedPosition = image ? lens_.positionAt(image->metadata().timestamp)
++					   : lens_.position();
++	const float position = 10.0f * static_cast<float>(
++		std::clamp(capturedPosition, lens_.minPos(), lens_.maxPos()) - lens_.minPos()) /
++		(lens_.maxPos() - lens_.minPos());
++	if (!image || !config || config->pixelFormat != formats::NV12 ||
++	    image->metadata().status != FrameMetadata::FrameSuccess) {
++		report(metadata, position);
++		return;
++	}
++
++	const double gain = metadata.get(controls::AnalogueGain).value_or(1.0f);
++	const double exposure = metadata.get(controls::ExposureTime).value_or(0) * gain;
++	if (lastExposure_ > 0.0 && exposure > 0.0 &&
++	    std::abs(exposure / lastExposure_ - 1.0) < 0.08)
++		stableFrames_++;
++	else
++		stableFrames_ = 0;
++	lastExposure_ = exposure;
++
++	CpuRead imageRead(image);
++	CpuRead rawRead(phase_ && af_->wantsRaw() ? raw : nullptr);
++	MappedFrameBuffer imageMap(image, MappedFrameBuffer::MapFlag::Read);
++	std::unique_ptr<MappedFrameBuffer> rawMap;
++	gaokun3::RawFrame rawFrame{};
++	if (rawRead.valid() && raw &&
++	    raw->metadata().status == FrameMetadata::FrameSuccess &&
++	    raw->metadata().sequence == image->metadata().sequence) {
++		rawMap = std::make_unique<MappedFrameBuffer>(raw, MappedFrameBuffer::MapFlag::Read);
++		if (rawMap->isValid() && !rawMap->planes().empty() &&
++		    rawMap->planes()[0].size() >= static_cast<size_t>(rawStride_) * rawSize_.height)
++			rawFrame = { rawMap->planes()[0].data(), static_cast<int>(rawStride_),
++				     static_cast<int>(rawSize_.width), static_cast<int>(rawSize_.height) };
++	}
++
++	const uint8_t *luma = nullptr;
++	if (imageRead.valid() && imageMap.isValid() && !imageMap.planes().empty() &&
++	    config->stride >= config->size.width &&
++	    imageMap.planes()[0].size() >= static_cast<size_t>(config->stride) * config->size.height)
++		luma = imageMap.planes()[0].data();
++	if (luma || metadata.contains(controls::FocusFoM.id())) {
++		float shown[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
++		if (!analogCrop_.isNull()) {
++			shown[0] = static_cast<float>(view.x - analogCrop_.x) / analogCrop_.width;
++			shown[1] = static_cast<float>(view.y - analogCrop_.y) / analogCrop_.height;
++			shown[2] = shown[0] + static_cast<float>(view.width) / analogCrop_.width;
++			shown[3] = shown[1] + static_cast<float>(view.height) / analogCrop_.height;
++		}
++		af_->onFrame(luma, config->size.width, config->size.height,
++			     config->stride, stableFrames_ >= 3, rawFrame.data ? &rawFrame : nullptr,
++			     metadata.get(controls::FocusFoM).value_or(-1), gain, shown);
++	}
++	report(metadata, position);
++}
++
++}
+diff --git a/src/libcamera/pipeline/qcom-ife/focus.h b/src/libcamera/pipeline/qcom-ife/focus.h
+new file mode 100644
+index 0000000..bc6a317
+--- /dev/null
++++ b/src/libcamera/pipeline/qcom-ife/focus.h
+@@ -0,0 +1,57 @@
++#pragma once
++
++#include <memory>
++
++#include <libcamera/controls.h>
++#include <libcamera/geometry.h>
++#include <libcamera/stream.h>
++
++#include "gaokun/AutoFocus.h"
++
++namespace libcamera {
++
++class CameraSensor;
++class FrameBuffer;
++
++class QcomIfeFocus
++{
++public:
++	QcomIfeFocus() = default;
++	explicit QcomIfeFocus(gaokun3::Lens lens)
++		: lens_(std::move(lens))
++	{
++	}
++
++	void init(CameraSensor *sensor);
++	void addControls(ControlInfoMap::Map &controls) const;
++	void configure(const Rectangle &analogCrop, const Rectangle &view, bool phase,
++		       const Size &rawSize, unsigned int rawStride);
++	void start(const ControlList &controls);
++	void stop();
++	void recover();
++	ControlList ipaControls(const ControlList &controls, const Rectangle &view);
++	void process(const ControlList &controls, ControlList &metadata,
++		     FrameBuffer *image, const StreamConfiguration *config,
++		     FrameBuffer *raw, const Rectangle &view);
++
++private:
++	void applyControls(const ControlList &controls);
++	void report(ControlList &metadata, float position) const;
++
++	gaokun3::Lens lens_;
++	std::unique_ptr<gaokun3::AutoFocus> af_;
++	Rectangle analogCrop_;
++	Rectangle view_;
++	Rectangle window_;
++	Size rawSize_;
++	unsigned int rawStride_ = 0;
++	bool phase_ = false;
++	int32_t mode_ = 0;
++	int32_t metering_ = 0;
++	int32_t queuedMetering_ = 0;
++	Rectangle queuedWindow_;
++	double lastExposure_ = 0.0;
++	unsigned int stableFrames_ = 0;
++};
++
++}
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+index f3323c3..85ea269 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+@@ -71,6 +71,8 @@ void AutoFocus::setMode(uint8_t androidAfMode)
+ 			   nm == Mode::Auto &&
+ 			   (mode_ == Mode::ContinuousPicture || mode_ == Mode::ContinuousVideo);
+ 	mode_ = nm;
++	paused_ = false;
++	pausing_ = false;
+ 	/* 手动对焦的位置只在这一段 OFF 里有效：再进 OFF 时没给距离就不动镜头 */
+ 	manualPos_ = -1;
+ 	if (carry) {
+@@ -322,7 +324,8 @@ double AutoFocus::gradientEnergy(const uint8_t *y, int w, int h, int stride, con
+ void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, bool sceneStable,
+ 			const RawFrame *raw, double hwScore, double gain, const float *view)
+ {
+-	if (!pixels || w <= 0 || h <= 0)
++	const bool haveImage = pixels && w > 0 && h > 0 && stride >= w;
++	if (!haveImage && hwScore < 0.0)
+ 		return;
+ 	/* setRegion() writes region_ under the lock from the request thread. */
+ 	float region[4];
+@@ -360,12 +363,15 @@ void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, bool sc
+ 		highGain_ = true;
+ 	else if (gain <= kFoMGainOff)
+ 		highGain_ = false;
+-	const int source = hwScore >= 0.0 && highGain_ ? 1 : 2;
++	const int source = hwScore >= 0.0 && (highGain_ || !haveImage) ? 1 : 2;
+ 	const double score =
+ 		source == 1 ? hwScore : gradientEnergy(pixels, w, h, stride, imgRegion, viewW);
+ 
+ 	std::lock_guard<std::mutex> lk(m_);
+ 
++	if (paused_ && !pausing_)
++		return;
++
+ 	/* Phase only where it is used (rescan check, phase search), not in settle
+ 	 * or move frames, nor while AUTO holds its lock. */
+ 	auto measure = [&]() {
+@@ -453,59 +459,13 @@ void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, bool sc
+ 
+ 	if (!lens_ || !lens_->usable())
+ 		return;
+-
+-	/*
+-	 * ── 调试口：把马达钉在指定位置（标定/排障用）──
+-	 *   setprop debug.gaokun3.camera.af.hold 700   → 停在 700，AF 不搜（报 INACTIVE）
+-	 *   setprop debug.gaokun3.camera.af.hold ""    → 恢复正常 AF（-1 同义）
+-	 * ★ 为什么必须留这个口子：自动搜索的"锐度曲线"分不清"焦点变了"和
+-	 *   "AE 漂了"——实测同一位置 1020 在 AGC 收敛前后差 3 倍。要证明马达真的
+-	 *   在动、以及焦点落在哪，唯一严谨的办法是把位置钉住逐点量图。
+-	 */
+-	{
+-		char buf[PROP_VALUE_MAX] = {};
+-		if (__system_property_get("debug.gaokun3.camera.af.hold", buf) > 0) {
+-			const int v = atoi(buf);
+-			holdPos_ = (lens_ && (v < lens_->minPos() || v > lens_->maxPos()))
+-					   ? -1 : v;
+-		} else {
+-			/* ★ 属性被清空（`setprop … ""`）或从未设置 ⇒ **必须解除钉住**。
+-			 *   早先这里只是"读不到就不改 holdPos_"，于是 setprop "" 之后
+-			 *   马达被永久钉在上一个位置 —— 实测 A/B 实验里"放开后画面纹丝不动",
+-			 *   排查半天才发现钉住根本没放开。 */
+-			holdPos_ = -1;
+-		}
+-	}
+-	if (holdPos_ >= 0) {
+-		if (!hold_)
+-			ALOGW("AF 被属性钉住：保持马达位置 %d，不再自动搜索", holdPos_);
+-		hold_ = true;
+-		scanning_ = false;
+-		moveTarget_ = -1;
+-		stableSeen_ = 0;
+-		if (lens_->position() != holdPos_) {
+-			if (lens_->setPosition(holdPos_)) {
+-				justMoved_ = true;
+-				settle_ = kSettleFrames;
+-			}
+-			return;
+-		}
+-		if (settle_ > 0) {
++	if (paused_ && pausing_ && !scanning_ && moveTarget_ < 0) {
++		if (settle_ > 0)
+ 			settle_--;
+-			return;
+-		}
+-		/* ★ 钉住状态下每帧打分数 = 直接得到"位置 → 分数"曲线，
+-		 *   外部脚本只要逐个 setprop 就能把整条对焦曲线标出来。 */
+-		ALOGI("AF 钉住采样 pos=%d 分数=%.1f", holdPos_, score);
++		else
++			pausing_ = false;
+ 		return;
+ 	}
+-	if (hold_) {
+-		ALOGI("AF 钉住解除，恢复自动搜索");
+-		hold_ = false;
+-		/* 连续模式：钉住期间镜头在别处，放开就重搜（不能把钉住位置的分数当成收敛基准）。 */
+-		if (mode_ == Mode::ContinuousPicture || mode_ == Mode::ContinuousVideo)
+-			startScan();
+-	}
+ 
+ 	if (mode_ == Mode::Off) {
+ 		/* 手动对焦：继续分步移动，或者开始一次 */
+@@ -927,6 +887,8 @@ void AutoFocus::clearRegion(float x0, float y0, float x1, float y1)
+ void AutoFocus::regionChanged(bool tap)
+ {
+ 	refScore_ = -1.0;
++	if (paused_ && !pausing_)
++		return;
+ 	if ((mode_ == Mode::ContinuousPicture || mode_ == Mode::ContinuousVideo) && !triggered_) {
+ 		startScan();
+ 		regionScan_ = tap;
+@@ -953,7 +915,7 @@ void AutoFocus::setPhaseAvailable(bool available)
+ bool AutoFocus::wantsRaw() const
+ {
+ 	std::lock_guard<std::mutex> lk(m_);
+-	if (!lens_ || !lens_->usable() || hold_ || mode_ == Mode::Off)
++	if (!lens_ || !lens_->usable() || (paused_ && !pausing_) || mode_ == Mode::Off)
+ 		return false;
+ 	return scanning_ || ((mode_ == Mode::ContinuousPicture ||
+ 			      mode_ == Mode::ContinuousVideo) && !triggered_);
+@@ -962,7 +924,7 @@ bool AutoFocus::wantsRaw() const
+ uint8_t AutoFocus::afState() const
+ {
+ 	std::lock_guard<std::mutex> lk(m_);
+-	if (!lens_ || !lens_->usable() || mode_ == Mode::Off || hold_)
++	if (!lens_ || !lens_->usable() || mode_ == Mode::Off)
+ 		return ANDROID_CONTROL_AF_STATE_INACTIVE;
+ 	if (mode_ == Mode::Auto) {
+ 		if (!triggered_)
+@@ -983,6 +945,39 @@ uint8_t AutoFocus::afState() const
+ 			  : ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED;
+ }
+ 
++void AutoFocus::pause(bool immediate)
++{
++	std::lock_guard<std::mutex> lock(m_);
++	if (mode_ != Mode::ContinuousPicture && mode_ != Mode::ContinuousVideo)
++		return;
++	paused_ = true;
++	pausing_ = !immediate && (scanning_ || moveTarget_ >= 0);
++	if (immediate) {
++		if (scanning_ || moveTarget_ >= 0)
++			converged_ = false;
++		scanning_ = false;
++		moveTarget_ = -1;
++	}
++}
++
++void AutoFocus::resume()
++{
++	std::lock_guard<std::mutex> lock(m_);
++	if (!paused_)
++		return;
++	paused_ = false;
++	pausing_ = false;
++	if (!scanning_ && (mode_ == Mode::ContinuousPicture ||
++			   mode_ == Mode::ContinuousVideo))
++		startScan();
++}
++
++int AutoFocus::pauseState() const
++{
++	std::lock_guard<std::mutex> lock(m_);
++	return pausing_ ? 1 : paused_ ? 2 : 0;
++}
++
+ uint8_t AutoFocus::lensState() const
+ {
+ 	std::lock_guard<std::mutex> lk(m_);
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+index c0e8d40..75b3e35 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+@@ -129,6 +129,9 @@ public:
+ 	bool wantsRaw() const;
+ 	/* Whether this stream configuration delivers RAW frames for phase. */
+ 	void setPhaseAvailable(bool available);
++	void pause(bool immediate);
++	void resume();
++	int pauseState() const;
+ 	uint8_t lensState() const;
+ 	float focusDistance() const;      /* 屈光度（1/m），UNCALIBRATED 下的标称值 */
+ 
+@@ -247,6 +250,8 @@ private:
+ 	mutable std::mutex m_;
+ 	Mode mode_ = Mode::Off;
+ 	bool triggered_ = false;
++	bool paused_ = false;
++	bool pausing_ = false;
+ 
+ 	bool scanning_ = false;
+ 	bool converged_ = false;
+@@ -310,11 +315,6 @@ private:
+ 	/* AF region in fractions of the frame; default the central 70%. */
+ 	float region_[4] = { 0.15f, 0.15f, 0.85f, 0.85f };
+ 	bool defaultRegion_ = true;      /* region_ 是默认区域，不是应用给的 */
+-	/* ★ 调试口：`debug.gaokun3.camera.af.hold <pos>` 把马达钉在某个位置、不搜对焦。
+-	 *   标定"这个马达到底动没动 / 焦点在哪"必须靠它 —— 自动搜索的曲线分不清
+-	 *   "焦点变了"和"AGC 漂了"。置 -1 或空串恢复正常 AF（见 AutoFocus.cpp）。 */
+-	bool hold_ = false;
+-	int holdPos_ = -1;
+ 	int stableSeen_ = 0;
+ 	int settle_ = 0;                 /* 还要等几帧才能采信这一帧的分数 */
+ 	int moves_ = 0;
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/README.md b/src/libcamera/pipeline/qcom-ife/gaokun/README.md
+new file mode 100644
+index 0000000..ef43d04
+--- /dev/null
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/README.md
+@@ -0,0 +1,73 @@
++# Gaokun rear-camera autofocus
++
++The portable AutoFocus and PhaseDetect algorithms come from
++`gaokun-android` at `af9b6aab43941e6ac6b5e2b8b7146cba600b2536`.
++Their fourteen source commits are retained in order, with original authors,
++author dates, subjects and complete descriptions. Only those algorithms are
++selected from the mixed HAL commits: this does not import JPEG, software ISP,
++Android service plumbing, flash or other features mentioned in their messages.
++`Ported-from` trailers identify the source of each commit.
++
++Linux integration lives in `../focus.{h,cpp}`. It runs in the pipeline handler,
++using the associated CameraLens, rather than looking up arbitrary subdevices.
++The IPA still computes FocusFoM and handles the ISP statistics and parameters.
++CPU image access stays in the pipeline process, with DMA-BUF read synchronization;
++no pointers are passed over IPA IPC and no unsigned-IPA override is required.
++
++## Controls and modes
++
++Only an OV13B10 with an associated DW9714 advertises this implementation.
++Manual is the default. Auto requires AfTrigger.Start; AfTrigger.Cancel cancels
++the scan. Continuous starts scanning when selected, including when supplied
++only to Camera::start(). AfTrigger is ignored in Continuous; AfPause provides
++immediate/deferred pause and resume. Mode changes cancel the old search.
++AfState and AfPauseState use libcamera enums, not Android enum values.
++
++LensPosition uses the source's monotonic, **uncalibrated** nominal 0..10-dioptre
++mapping onto the safe 128..900 codes, intersected with the actual driver range.
++It is not a measured focus-distance calibration. Reported positions are the last
++successful command at the image's monotonic timestamp, not physical readback.
++The source's Android debug property is intentionally not available; standard
++Manual/LensPosition controls replace that debugging path.
++
++The algorithm retains coarse/fine deterministic scanning, parabolic refinement,
++maximum 150-code moves and a four-frame settling guard. The actual Linux driver
++and sensor delay still need hardware validation. Exposure/gain stability gates
++sampling. Bright scenes use NV12 luma gradients; high gain selects normalized
++IFE FocusFoM with hysteresis. If CPU image mapping/synchronization fails,
++FocusFoM can be used without reading image data.
++
++## Phase detection
++
++PDAF is enabled only for full-active-area RAW10 OV13B10 readout with H+V flip,
++matching the measured shielded-pixel layout. It follows phase with contrast
++confirmation and falls back to CDAF when phase is unavailable/untrustworthy.
++Binned modes remain binned and use CDAF; AF never forces full-size readout.
++
++If an application has not configured a RAW stream, the pipeline allocates
++four internal RDI buffers in an eligible full-size configuration. Every request
++queues one with its image/parameters/statistics and waits for its completion.
++The original, pre-normalization sequence numbers must match before samples
++are accepted. Buffers are retained until AF finishes reading them and the
++request completes, then recycled. RAW is started, stopped and recovered with
++the other nodes, never toggled independently during preview. This consumes
++RAW bandwidth throughout an eligible full-size session, even while AF is paused.
++
++AfWindows uses pixel-array coordinates. Default gradient and BF windows follow
++the visible crop; image coordinates and RAW coordinates are transformed
++separately. Requests complete in sequence so AF never consumes an older frame
++after a newer one.
++
++## Offline verification and limits
++
++`meson test -C build-af --no-rebuild qcom-ife-focus` runs only the focused,
++hardware-free test. It covers synthetic packed RAW10 phase signs, flat/invalid
++input, delayed contrast curves, bright gradients, gain-source changes, hybrid
++PDAF refinement, missing-RAW fallback, continuous rescans, manual safe endpoints,
++pause/resume/cancel, motor errors, start-only controls and fixed-focus exclusion.
++
++Compilation and synthetic curves do not validate media ancillary links, actual
++motor power, buffer queue recovery, DMA-BUF importer behavior, near/far target
++quality, full-size RAW synchronization, power consumption or suspend/resume.
++Those checks require the matching camera kernel and explicit hardware testing.
++No changes to PipeWire, GStreamer control exposure or applications are included.
+diff --git a/src/libcamera/pipeline/qcom-ife/meson.build b/src/libcamera/pipeline/qcom-ife/meson.build
+index 97d77c0..0b31538 100644
+--- a/src/libcamera/pipeline/qcom-ife/meson.build
++++ b/src/libcamera/pipeline/qcom-ife/meson.build
+@@ -2,4 +2,7 @@
+ 
+ libcamera_internal_sources += files([
+     'qcom_ife.cpp',
++    'focus.cpp',
++    'gaokun/AutoFocus.cpp',
++    'gaokun/PhaseDetect.cpp',
+ ])
+diff --git a/src/libcamera/pipeline/qcom-ife/qcom_ife.cpp b/src/libcamera/pipeline/qcom-ife/qcom_ife.cpp
+index ac97474..b96c541 100644
+--- a/src/libcamera/pipeline/qcom-ife/qcom_ife.cpp
++++ b/src/libcamera/pipeline/qcom-ife/qcom_ife.cpp
+@@ -61,6 +61,8 @@
+ #include "libcamera/internal/v4l2_subdevice.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
++#include "focus.h"
++
+ namespace libcamera {
+ 
+ LOG_DEFINE_CATEGORY(QcomIfe)
+@@ -287,6 +289,10 @@ struct QcomIfeFrameInfo {
+ 	bool paramsQueued;
+ 	bool paramsDone;
+ 	bool statsDone;
++	FrameBuffer *focusRaw = nullptr;
++	bool focusRawDone = true;
++	bool focusValid = true;
++	std::optional<uint32_t> focusSequence;
+ };
+ 
+ class QcomIfeCameraData : public Camera::Private
+@@ -322,6 +328,7 @@ public:
+ 
+ 	std::unique_ptr<ipa::qcom_ife::IPAProxyQcomIfe> ipa_;
+ 	std::unique_ptr<DelayedControls> delayedCtrls_;
++	QcomIfeFocus focus_;
+ 
+ private:
+ 	std::vector<unsigned int> bayerCodes_;
+@@ -471,6 +478,7 @@ void QcomIfeCameraData::updateControls(const ControlInfoMap &ipaControls,
+ 
+ 	for (const auto &c : ipaControls)
+ 		controls.emplace(c.first, c.second);
++	focus_.addControls(controls);
+ 
+ 	if (!zoomMax.isNull())
+ 		controls[&controls::ScalerCrop] = ControlInfo(zoomMin, zoomMax, zoomMax);
+@@ -495,6 +503,7 @@ int QcomIfeCameraData::loadIPA()
+ 		return -ENOENT;
+ 
+ 	ipa_->setSensorControls.connect(this, &QcomIfeCameraData::setSensorControls);
++	focus_.init(sensor_.get());
+ 
+ 	std::string tuningFile = ipa_->configurationFile(sensor_->model() + ".yaml",
+ 							 "uncalibrated.yaml");
+@@ -801,6 +810,7 @@ private:
+ 	QcomIfeFrameInfo *findFrameInfo(FrameBuffer *buffer);
+ 	void setFrame(const QcomIfeFrameInfo &info, FrameBuffer *buffer);
+ 	void tryComplete(QcomIfeFrameInfo *info);
++	void checkFocusFrame(QcomIfeFrameInfo &info, FrameBuffer *buffer);
+ 	void queueFrame(QcomIfeCameraData *data);
+ 
+ 	void imageReady(FrameKind kind, FrameBuffer *buffer);
+@@ -836,6 +846,9 @@ private:
+ 	std::unique_ptr<V4L2VideoDevice> raw_;
+ 	bool rawConfigured_ = false;
+ 	bool rawStreaming_ = false;
++	bool internalRaw_ = false;
++	Size rawSize_;
++	unsigned int rawStride_ = 0;
+ 	/* The display output path and its node, if present */
+ 	std::unique_ptr<V4L2Subdevice> disp_;
+ 	std::unique_ptr<V4L2VideoDevice> dispVideo_;
+@@ -879,6 +892,8 @@ private:
+ 	/* The parameters, for the outputs block after those of the IPA */
+ 	std::map<const FrameBuffer *, std::unique_ptr<MappedFrameBuffer>> paramsMaps_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> statsBuffers_;
++	std::vector<std::unique_ptr<FrameBuffer>> focusRawBuffers_;
++	std::queue<FrameBuffer *> availableFocusRawBuffers_;
+ 	std::queue<FrameBuffer *> availableParamsBuffers_;
+ 	std::queue<FrameBuffer *> availableStatsBuffers_;
+ 	std::vector<IPABuffer> ipaBuffers_;
+@@ -1004,6 +1019,9 @@ int PipelineHandlerQcomIfe::configure(Camera *camera, CameraConfiguration *c)
+ 	/* Nothing of a previous configuration holds if this one fails */
+ 	dispConfigured_ = false;
+ 	rawConfigured_ = false;
++	internalRaw_ = false;
++	rawSize_ = {};
++	rawStride_ = 0;
+ 	dualSplit_ = 0;
+ 
+ 	/* Links: sensor -> CSIPHY -> CSID 0 -> IPP -> VFE 0 pixel path */
+@@ -1236,7 +1254,17 @@ video:
+ 	 * the ports linked then.
+ 	 */
+ 	rawConfigured_ = false;
+-	if (rawCfg) {
++	IPACameraSensorInfo focusSensorInfo{};
++	ret = data->sensor_->sensorInfo(&focusSensorInfo);
++	if (ret)
++		return ret;
++	const bool phaseEligible = data->sensor_->model() == "ov13b10" &&
++				   data->sensor_->focusLens() && raw_ &&
++				   format.size == focusSensorInfo.activeArea.size() &&
++				   config->combinedTransform_ == Transform::HVFlip &&
++				   BayerFormat::fromMbusCode(format.code).bitDepth == 10;
++	internalRaw_ = phaseEligible && !rawCfg;
++	if (rawCfg || internalRaw_) {
+ 		link = media_->link(kCsidName, kCsidRdiPad, kRdiName, 0);
+ 		if (!link || link->setEnabled(true)) {
+ 			LOG(QcomIfe, Error) << "Cannot link " << kCsidName << " to " << kRdiName;
+@@ -1257,18 +1285,25 @@ video:
+ 		}
+ 
+ 		V4L2DeviceFormat rawFormat;
+-		rawFormat.fourcc = raw_->toV4L2PixelFormat(rawCfg->pixelFormat);
+-		rawFormat.size = rawCfg->size;
++		BayerFormat rawBayer = BayerFormat::fromMbusCode(format.code);
++		rawBayer.order = data->sensor_->bayerOrder(config->combinedTransform_);
++		rawBayer.packing = BayerFormat::Packing::CSI2;
++		const PixelFormat rawPixelFormat = rawCfg ? rawCfg->pixelFormat : rawBayer.toPixelFormat();
++		const Size rawSize = rawCfg ? rawCfg->size : format.size;
++		rawFormat.fourcc = raw_->toV4L2PixelFormat(rawPixelFormat);
++		rawFormat.size = rawSize;
+ 		rawFormat.planesCount = 1;
+ 		ret = raw_->setFormat(&rawFormat);
+ 		if (ret)
+ 			return ret;
+-		if (rawFormat.size != rawCfg->size ||
+-		    rawFormat.fourcc != raw_->toV4L2PixelFormat(rawCfg->pixelFormat)) {
++		if (rawFormat.size != rawSize ||
++		    rawFormat.fourcc != raw_->toV4L2PixelFormat(rawPixelFormat)) {
+ 			LOG(QcomIfe, Error) << "RAW node took " << rawFormat;
+ 			return -EINVAL;
+ 		}
+ 		rawConfigured_ = true;
++		rawSize_ = rawFormat.size;
++		rawStride_ = rawFormat.planes[0].bpl;
+ 	}
+ 
+ 	V4L2DeviceFormat statsFormat;
+@@ -1336,6 +1371,9 @@ video:
+ 
+ 	BayerFormat::Order bayerOrder =
+ 		data->sensor_->bayerOrder(config->combinedTransform_);
++	data->focus_.configure(ipaConfig.sensorInfo.analogCrop,
++			       dispGeom_.scalerCropMax, phaseEligible && rawConfigured_,
++			       rawSize_, rawStride_);
+ 	ControlInfoMap ipaControls;
+ 	ret = data->ipa_->configure(ipaConfig, utils::to_underlying(bayerOrder),
+ 				    &ipaControls);
+@@ -1493,6 +1531,15 @@ int PipelineHandlerQcomIfe::allocateBuffers(Camera *camera)
+ 		paramsBuffers_.clear();
+ 		return ret;
+ 	}
++	if (internalRaw_) {
++		ret = raw_->allocateBuffers(kBufferCount, &focusRawBuffers_);
++		if (ret < 0) {
++			freeBuffers(camera);
++			return ret;
++		}
++		for (const auto &buffer : focusRawBuffers_)
++			availableFocusRawBuffers_.push(buffer.get());
++	}
+ 
+ 	/* Statistics are read only for the IPA, parameters are written */
+ 	unsigned int ipaBufferId = 1;
+@@ -1516,6 +1563,11 @@ int PipelineHandlerQcomIfe::allocateBuffers(Camera *camera)
+ 			statsBuffers_.clear();
+ 			params_->releaseBuffers();
+ 			stats_->releaseBuffers();
++			if (internalRaw_) {
++				availableFocusRawBuffers_ = {};
++				focusRawBuffers_.clear();
++				raw_->releaseBuffers();
++			}
+ 			return -ENOMEM;
+ 		}
+ 		paramsMaps_[buffer.get()] = std::move(map);
+@@ -1547,6 +1599,8 @@ void PipelineHandlerQcomIfe::freeBuffers(Camera *camera)
+ 
+ 	availableParamsBuffers_ = {};
+ 	availableStatsBuffers_ = {};
++	availableFocusRawBuffers_ = {};
++	focusRawBuffers_.clear();
+ 	paramsMaps_.clear();
+ 	paramsBuffers_.clear();
+ 	statsBuffers_.clear();
+@@ -1572,7 +1626,7 @@ int PipelineHandlerQcomIfe::start(Camera *camera, const ControlList *controls)
+ 	ret = video_->importBuffers(data->stream_.configuration().bufferCount);
+ 	if (!ret && dispConfigured_)
+ 		ret = dispVideo_->importBuffers(data->dispStream_.configuration().bufferCount);
+-	if (!ret && rawConfigured_)
++	if (!ret && rawConfigured_ && !internalRaw_)
+ 		ret = raw_->importBuffers(data->rawStream_.configuration().bufferCount);
+ 	if (ret) {
+ 		freeBuffers(camera);
+@@ -1610,6 +1664,7 @@ int PipelineHandlerQcomIfe::start(Camera *camera, const ControlList *controls)
+ 	}
+ 
+ 	data->delayedCtrls_->reset();
++	data->focus_.start(controls ? *controls : ControlList{ controls::controls });
+ 
+ 	/* Frame start events of the pixel path drive the sensor controls */
+ 	ret = pix_->setFrameStartEnabled(true);
+@@ -1653,6 +1708,7 @@ error_events:
+ 				    &DelayedControls::applyControls);
+ 	pix_->setFrameStartEnabled(false);
+ error_ipa:
++	data->focus_.stop();
+ 	data->ipa_->stop();
+ 	freeBuffers(camera);
+ 	return ret;
+@@ -1663,6 +1719,7 @@ void PipelineHandlerQcomIfe::stopDevice(Camera *camera)
+ 	QcomIfeCameraData *data = cameraData(camera);
+ 
+ 	camera_ = nullptr;
++	data->focus_.stop();
+ 	data->ipa_->stop();
+ 
+ 	/*
+@@ -1732,7 +1789,8 @@ int PipelineHandlerQcomIfe::queueRequestDevice(Camera *camera, Request *request)
+ 	}
+ 
+ 	/* maxQueuedRequestsDevice is kBufferCount, as many as the buffers */
+-	if (availableParamsBuffers_.empty() || availableStatsBuffers_.empty()) {
++	if (availableParamsBuffers_.empty() || availableStatsBuffers_.empty() ||
++	    (internalRaw_ && availableFocusRawBuffers_.empty())) {
+ 		LOG(QcomIfe, Error) << "Parameters or statistics buffer underrun";
+ 		return -ENOBUFS;
+ 	}
+@@ -1743,6 +1801,12 @@ int PipelineHandlerQcomIfe::queueRequestDevice(Camera *camera, Request *request)
+ 	availableParamsBuffers_.pop();
+ 	info.statBuffer = availableStatsBuffers_.front();
+ 	availableStatsBuffers_.pop();
++	if (internalRaw_) {
++		info.focusRaw = availableFocusRawBuffers_.front();
++		availableFocusRawBuffers_.pop();
++		info.focusRawDone = false;
++		outputs |= IFE17X_OUTPUT_RDI;
++	}
+ 	info.outputs = outputs;
+ 	info.frameKnown = false;
+ 	info.dispWindow = false;
+@@ -1775,7 +1839,10 @@ int PipelineHandlerQcomIfe::queueRequestDevice(Camera *camera, Request *request)
+ 						      *pattern);
+ 	}
+ 
+-	data->ipa_->queueRequest(request->sequence(), request->controls());
++	const Rectangle focusView = info.dispWindow && !(info.outputs & IFE17X_OUTPUT_FULL)
++					    ? info.dispShown : dispGeom_.scalerCropMax;
++	data->ipa_->queueRequest(request->sequence(),
++				 data->focus_.ipaControls(request->controls(), focusView));
+ 	data->ipa_->fillParams(request->sequence(), info.paramBuffer->cookie());
+ 
+ 	return 0;
+@@ -1801,6 +1868,8 @@ void PipelineHandlerQcomIfe::paramsComputed(unsigned int requestId, uint32_t byt
+ 	if (failed_ || !camera_) {
+ 		availableParamsBuffers_.push(info.paramBuffer);
+ 		availableStatsBuffers_.push(info.statBuffer);
++		if (info.focusRaw)
++			availableFocusRawBuffers_.push(info.focusRaw);
+ 		frameInfo_.erase(it);
+ 		cancelRequest(request);
+ 		return;
+@@ -1858,6 +1927,8 @@ void PipelineHandlerQcomIfe::paramsComputed(unsigned int requestId, uint32_t byt
+ 					    << requestId;
+ 			availableParamsBuffers_.push(info.paramBuffer);
+ 			availableStatsBuffers_.push(info.statBuffer);
++			if (info.focusRaw)
++				availableFocusRawBuffers_.push(info.focusRaw);
+ 			frameInfo_.erase(it);
+ 			cancelRequest(request);
+ 			queueError();
+@@ -1887,6 +1958,11 @@ void PipelineHandlerQcomIfe::paramsComputed(unsigned int requestId, uint32_t byt
+ 	 * output buffer last.
+ 	 */
+ 	QcomIfeCameraData *data = cameraData(request->_d()->camera());
++	if (info.focusRaw && raw_->queueBuffer(info.focusRaw) < 0) {
++		info.focusValid = false;
++		info.focusRawDone = true;
++		queueError();
++	}
+ 	for (bool full : { false, true }) {
+ 		for (auto &[stream, buffer] : request->buffers()) {
+ 			if ((stream == &data->stream_) != full)
+@@ -2159,9 +2235,12 @@ QcomIfeFrameInfo *PipelineHandlerQcomIfe::findFrameInfo(FrameBuffer *buffer)
+ 
+ void PipelineHandlerQcomIfe::tryComplete(QcomIfeFrameInfo *info)
+ {
++	if (frameInfo_.empty())
++		return;
++	info = &frameInfo_.begin()->second;
+ 	Request *request = info->request;
+ 
+-	if (!info->paramsDone || !info->statsDone)
++	if (!info->paramsDone || !info->statsDone || !info->focusRawDone)
+ 		return;
+ 	if (request->hasPendingBuffers())
+ 		return;
+@@ -2174,12 +2253,43 @@ void PipelineHandlerQcomIfe::tryComplete(QcomIfeFrameInfo *info)
+ 		if (buffer->metadata().status == FrameMetadata::FrameSuccess)
+ 			setFrame(*info, buffer);
+ 	}
++	QcomIfeCameraData *data = cameraData(request->_d()->camera());
++	FrameBuffer *image = request->findBuffer(&data->stream_);
++	const StreamConfiguration *imageConfig = &data->stream_.configuration();
++	Rectangle view = dispGeom_.scalerCropMax;
++	if (!image) {
++		image = request->findBuffer(&data->dispStream_);
++		imageConfig = &data->dispStream_.configuration();
++		view = info->dispShown;
++	}
++	FrameBuffer *raw = info->focusRaw ? info->focusRaw : request->findBuffer(&data->rawStream_);
++	data->focus_.process(request->controls(), request->_d()->metadata(),
++			     info->focusValid ? image : nullptr, imageConfig,
++			     info->focusValid ? raw : nullptr, view);
+ 
+ 	availableParamsBuffers_.push(info->paramBuffer);
+ 	availableStatsBuffers_.push(info->statBuffer);
++	if (info->focusRaw)
++		availableFocusRawBuffers_.push(info->focusRaw);
+ 
+ 	frameInfo_.erase(request->sequence());
+ 	completeRequest(request);
++	if (!frameInfo_.empty())
++		tryComplete(&frameInfo_.begin()->second);
++}
++
++void PipelineHandlerQcomIfe::checkFocusFrame(QcomIfeFrameInfo &info, FrameBuffer *buffer)
++{
++	if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
++		info.focusValid = false;
++		return;
++	}
++	const uint32_t sequence = buffer->metadata().sequence;
++	if (info.focusSequence && *info.focusSequence != sequence)
++		info.focusValid = false;
++	if (info.frameKnown && info.frame != sequence)
++		info.focusValid = false;
++	info.focusSequence = sequence;
+ }
+ 
+ /* An image of the full or the display output: both are of the same frame */
+@@ -2191,6 +2301,7 @@ void PipelineHandlerQcomIfe::imageReady(FrameKind kind, FrameBuffer *buffer)
+ 		return;
+ 
+ 	QcomIfeFrameInfo &info = it->second;
++	checkFocusFrame(info, buffer);
+ 
+ 	if (buffer->metadata().status != FrameMetadata::FrameCancelled) {
+ 		setFrame(info, buffer);
+@@ -2218,10 +2329,23 @@ void PipelineHandlerQcomIfe::dispBufferReady(FrameBuffer *buffer)
+ void PipelineHandlerQcomIfe::rawBufferReady(FrameBuffer *buffer)
+ {
+ 	Request *request = buffer->request();
++	if (!request) {
++		for (auto &[sequence, info] : frameInfo_) {
++			if (info.focusRaw != buffer)
++				continue;
++			checkFocusFrame(info, buffer);
++			setFrame(info, buffer);
++			info.focusRawDone = true;
++			tryComplete(&info);
++			return;
++		}
++		return;
++	}
+ 	auto it = frameInfo_.find(request->sequence());
+ 	if (it == frameInfo_.end())
+ 		return;
+ 
++	checkFocusFrame(it->second, buffer);
+ 	if (buffer->metadata().status == FrameMetadata::FrameSuccess) {
+ 		setFrame(it->second, buffer);
+ 		checkFrame(FrameKind::Raw, request, buffer);
+@@ -2241,6 +2365,8 @@ void PipelineHandlerQcomIfe::paramsBufferReady(FrameBuffer *buffer)
+ 		checkFrame(FrameKind::Params, info->request, buffer);
+ 		info->frame = buffer->metadata().sequence;
+ 		info->frameKnown = true;
++		if (info->focusSequence && *info->focusSequence != info->frame)
++			info->focusValid = false;
+ 	}
+ 
+ 	info->paramsDone = true;
+@@ -2255,12 +2381,14 @@ void PipelineHandlerQcomIfe::statsBufferReady(FrameBuffer *buffer)
+ 
+ 	/* Cancelled or failed: no grid for the IPA, no metadata */
+ 	if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
++		info->focusValid = false;
+ 		info->statsDone = true;
+ 		tryComplete(info);
+ 		return;
+ 	}
+ 
+ 	Request *request = info->request;
++	checkFocusFrame(*info, buffer);
+ 	setFrame(*info, buffer);
+ 	checkFrame(FrameKind::Stats, request, buffer);
+ 	QcomIfeCameraData *data = cameraData(request->_d()->camera());
+@@ -2307,6 +2435,7 @@ void PipelineHandlerQcomIfe::recover()
+ 		return;
+ 
+ 	QcomIfeCameraData *data = cameraData(camera_);
++	data->focus_.recover();
+ 
+ 	if (++failedRestarts_ > kMaxFailedRestarts) {
+ 		LOG(QcomIfe, Error)
+@@ -2384,6 +2513,8 @@ void PipelineHandlerQcomIfe::recover()
+ 
+ 		availableParamsBuffers_.push(info.paramBuffer);
+ 		availableStatsBuffers_.push(info.statBuffer);
++		if (info.focusRaw)
++			availableFocusRawBuffers_.push(info.focusRaw);
+ 		frameInfo_.erase(it);
+ 		cancelRequest(request);
+ 	}

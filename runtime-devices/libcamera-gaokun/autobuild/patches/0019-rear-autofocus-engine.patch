@@ -1,0 +1,757 @@
+From 44646558701146aae85e1475829d69bf088cdac9 Mon Sep 17 00:00:00 2001
+From: Vahiru <nekovahiru@gmail.com>
+Date: Sun, 20 Sep 2026 22:55:26 +0800
+Subject: [PATCH 19/34] =?UTF-8?q?camera:=20=E5=90=8E=E6=91=84=E8=87=AA?=
+ =?UTF-8?q?=E5=8A=A8=E5=AF=B9=E7=84=A6=EF=BC=88VCM=20=E7=9B=B4=E9=A9=B1=20?=
+ =?UTF-8?q?+=20CDAF=20=E6=89=AB=E6=8F=8F=EF=BC=89=EF=BC=8C=E5=B9=B6?=
+ =?UTF-8?q?=E7=BA=B3=E5=85=A5=E5=B4=A9=E6=BA=83=E4=BF=AE=E5=A4=8D=E4=B8=8E?=
+ =?UTF-8?q?=E6=9C=9D=E5=90=91=E6=A0=87=E5=AE=9A?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+一、新增后摄自动对焦（AutoFocus / Lens）
+- 硬件事实：VCM = dw9714 @ i2c 1-000c，内核把它暴露成独立 v4l2 子设备
+  （按 /sys/class/video4linux/*/name 含 "dw9714" 定位，节点号随开机变），
+  控件 V4L2_CID_FOCUS_ABSOLUTE，范围 [0,1023]。libcamera 不实现 LensPosition
+  （全树只有 control_ids_core.yaml 有定义，src/libcamera 无人处理），
+  故由 HAL 自己 open subdev 直驱；SELinux 已允许 hal_camera 访问 video_device。
+- 代码：Lens.{h,cpp}（找节点 / 查范围 / 写位置，带失败退避）、
+  AutoFocus.{h,cpp}（对比度检测 CDAF + Android AF 状态机）、
+  lens-probe.cpp（独立探针 gaokun3-lens-probe info|sweep|hold|goto）。
+- 元数据三处必须成对一致：AF_AVAILABLE_MODES 含非 OFF、
+  LENS_INFO_MINIMUM_FOCUS_DISTANCE > 0、features.xml 的 camera.autofocus。
+  前摄 hi846 无马达，只有后摄声明 AF。
+- 锐度指标 = 4×4 块平均 → 拉普拉斯 → 除以亮度总和。
+  （单像素采样会让传感器噪声主导；一阶梯度会被画面里的大块明暗吃满。）
+- 搜索 = 确定性扫描（粗扫 9 点覆盖全行程 + 峰附近细扫 ±2 格），不用爬山：
+  爬山是局部算法，实测会卡在"先探到坏的那一侧"（反向也只是从那一侧往回挪），
+  峰在另一侧整片区域从未被探索（收敛到 896/34.9，而真峰在 320/347）。
+- 移动马达后等 3 帧再采样：相机/ISP 流水线里还有 3–4 帧是旧位置曝出来的，
+  否则"位置"与"分数"错配。
+- AE 未收敛的帧只跳过、不作废重来（AGC 是频繁台阶式调整，作废会把搜索重置）。
+- 调试口 debug.gaokun3.camera.af.hold <pos|"">，每帧读取，用于逐点标定。
+
+二、崩溃修复（旋转/切横竖屏必崩）
+- configureStreams()/close() 在持 mutex_ 时调 cam_->stop()：stop 撤销在途请求会
+  触发 onRequestCompleted（首件事就是拿同一把锁）⇒ 重入死锁 ⇒ waitUntilIdle
+  超时(-110) ⇒ ERROR_CAMERA_DEVICE。改为 unique_lock + 解锁后 stop。
+- pending_ 绝不能持有 unique_ptr<Request>（clear() 会析构在途请求 → UAF）；
+  定案：idle 归 freeRequests_，queue 后 libcamera 持裸指针，回调里包回还池。
+- 池空时不"接受 0"（框架会等一个永不到来的结果），改为等 freeCv_。
+
+三、实机验证（标准对焦卡，真机实测数据）
+- 马达确实物理移动：乱序对照（0→1023→0→1023→512→512）位置效应 7.53/7.63，
+  同一位置不同时刻仅 2.2/2.4 ⇒ 位置效应是时间漂移的 3 倍且可复现。
+- 对焦曲线单峰：峰 pos≈320 / 分数 347，峰谷比 10.5，点内噪声 0.3~3%。
+- AF 自动搜索收敛到 317 / 351.6（命中真峰）；画面变差时连续 AF 会重搜回 317。
+- 目视 A/B（同一会话内）：钉在 1023 时 Siemens 星完全糊成一片，
+  AF 收敛后星芒根根分明、图卡文字可读。
+
+Ported-from: gaokun-android 7d4bf94dd1dfe8a9d3ff47d435f5ba81a003cd0b
+Port-scope: AutoFocus and PhaseDetect only; preserve the AF history.
+Port-adaptation: Relocate the portable algorithms into qcom-ife/gaokun.
+Port-adaptation: Replace Android metadata/log includes and direct device
+ scanning with private enums, libcamera logging and a CameraLens callback.
+---
+ .../pipeline/qcom-ife/gaokun/AfPlatform.h     |  45 ++
+ .../pipeline/qcom-ife/gaokun/AutoFocus.cpp    | 426 ++++++++++++++++++
+ .../pipeline/qcom-ife/gaokun/AutoFocus.h      | 127 ++++++
+ src/libcamera/pipeline/qcom-ife/gaokun/Lens.h |  69 +++
+ 4 files changed, 667 insertions(+)
+ create mode 100644 src/libcamera/pipeline/qcom-ife/gaokun/AfPlatform.h
+ create mode 100644 src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+ create mode 100644 src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+ create mode 100644 src/libcamera/pipeline/qcom-ife/gaokun/Lens.h
+
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AfPlatform.h b/src/libcamera/pipeline/qcom-ife/gaokun/AfPlatform.h
+new file mode 100644
+index 0000000..59333b9
+--- /dev/null
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AfPlatform.h
+@@ -0,0 +1,45 @@
++#pragma once
++
++#include <cstdio>
++#include <cstdint>
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++LOG_DECLARE_CATEGORY(QcomIfe)
++}
++
++namespace gaokun3 {
++
++enum : uint8_t {
++	ANDROID_CONTROL_AF_MODE_OFF = 0,
++	ANDROID_CONTROL_AF_MODE_AUTO = 1,
++	ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO = 3,
++	ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE = 4,
++	ANDROID_CONTROL_AF_TRIGGER_START = 1,
++	ANDROID_CONTROL_AF_TRIGGER_CANCEL = 2,
++	ANDROID_CONTROL_AF_STATE_INACTIVE = 0,
++	ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN = 1,
++	ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED = 2,
++	ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN = 3,
++	ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED = 4,
++	ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED = 5,
++	ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED = 6,
++	ANDROID_LENS_STATE_STATIONARY = 0,
++	ANDROID_LENS_STATE_MOVING = 1,
++};
++
++template<typename... Args>
++void afLog(const char *format, Args... args)
++{
++	char message[512];
++	std::snprintf(message, sizeof(message), format, args...);
++	using namespace libcamera;
++	LOG(QcomIfe, Debug) << message;
++}
++
++}
++
++#define ALOGI(...) gaokun3::afLog(__VA_ARGS__)
++#define ALOGD(...) gaokun3::afLog(__VA_ARGS__)
++#define ALOGW(...) gaokun3::afLog(__VA_ARGS__)
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+new file mode 100644
+index 0000000..6f86fc2
+--- /dev/null
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+@@ -0,0 +1,426 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "AutoFocus.h"
++
++#include <algorithm>
++#include <cmath>
++
++namespace gaokun3 {
++
++namespace {
++
++/* RGB24 取亮度，整数近似 0.25R + 0.5G + 0.25B（移位实现，避免每像素浮点）。 */
++inline int lumaAt(const uint8_t *p)
++{
++	return (static_cast<int>(p[0]) + 2 * static_cast<int>(p[1]) + p[2]) >> 2;
++}
++
++} /* namespace */
++
++void AutoFocus::attach(Lens *lens)
++{
++	std::lock_guard<std::mutex> lk(m_);
++	lens_ = lens;
++	if (lens_)
++		bestPos_ = lens_->position();
++}
++
++bool AutoFocus::ready() const
++{
++	std::lock_guard<std::mutex> lk(m_);
++	return lens_ && lens_->usable();
++}
++
++bool AutoFocus::shouldScan() const
++{
++	switch (mode_) {
++	case Mode::ContinuousPicture:
++	case Mode::ContinuousVideo:
++		return true;
++	case Mode::Auto:
++		return triggered_;
++	default:
++		return false;
++	}
++}
++
++bool AutoFocus::locked() const
++{
++	return triggered_ && converged_;
++}
++
++void AutoFocus::setMode(uint8_t androidAfMode)
++{
++	Mode nm = Mode::Off;
++	switch (androidAfMode) {
++	case ANDROID_CONTROL_AF_MODE_AUTO:
++		nm = Mode::Auto;
++		break;
++	case ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE:
++		nm = Mode::ContinuousPicture;
++		break;
++	case ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO:
++		nm = Mode::ContinuousVideo;
++		break;
++	default:
++		nm = Mode::Off;
++		break;
++	}
++
++	std::lock_guard<std::mutex> lk(m_);
++	if (nm == mode_)
++		return;
++	ALOGI("AF 模式 %u -> %d（0=OFF 1=AUTO 2=CONT_PIC 3=CONT_VID）",
++	      androidAfMode, static_cast<int>(nm));
++	mode_ = nm;
++	triggered_ = false;
++	scanning_ = false;
++	converged_ = false;
++	stable_ = 0;
++	if (nm != Mode::Off)
++		startScan();
++}
++
++void AutoFocus::trigger(uint8_t androidAfTrigger)
++{
++	std::lock_guard<std::mutex> lk(m_);
++	if (androidAfTrigger == ANDROID_CONTROL_AF_TRIGGER_START) {
++		ALOGI("AF 触发 START");
++		triggered_ = true;
++		startScan();
++	} else if (androidAfTrigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL) {
++		ALOGI("AF 触发 CANCEL");
++		triggered_ = false;
++		scanning_ = false;
++		converged_ = false;
++		stable_ = 0;
++	}
++}
++
++/* 调用者必须已持锁。 */
++void AutoFocus::startScan()
++{
++	if (!lens_ || !lens_->usable())
++		return;
++	scanning_ = true;
++	converged_ = false;
++	moves_ = 0;
++	bestScore_ = 0.0;
++	bestPos_ = lens_->position();
++	stable_ = 0;
++	fineDone_ = false;
++	/* 粗扫 kCoarsePoints 点（含两端）覆盖整个行程；峰附近的细扫在粗扫结束后生成。 */
++	sweep_.clear();
++	const int lo = lens_->minPos();
++	const int hi = lens_->maxPos();
++	for (int i = 0; i < kCoarsePoints; i++)
++		sweep_.push_back(lo + (hi - lo) * i / (kCoarsePoints - 1));
++	sweepIdx_ = 0;
++	settle_ = kSettleFrames;   /* 起始位置也要等流水线把画面换过来再采第一个点 */
++}
++
++void AutoFocus::apply(int pos)
++{
++	if (!lens_)
++		return;
++	if (lens_->setPosition(pos)) {
++		justMoved_ = true;
++		bestPos_ = (bestScore_ <= 0.0) ? pos : bestPos_;
++	}
++}
++
++/* 调用者必须已持锁。 */
++void AutoFocus::finishScan()
++{
++	scanning_ = false;
++	converged_ = bestScore_ >= kMinScore;
++	stable_ = 0;
++	settle_ = 0;    /* 搜索结束，后面的"画面变化重扫"判定不必再等稳定帧 */
++	if (lens_ && lens_->position() != bestPos_)
++		apply(bestPos_);
++	ALOGI("AF 搜索结束：最佳位置 %d 分数 %.1f（%s）共 %d 次移动",
++	      bestPos_, bestScore_, converged_ ? "已合焦" : "未合焦（场景对比度太低）",
++	      moves_);
++}
++
++double AutoFocus::sharpness(const uint8_t *rgb, int w, int h)
++{
++	/*
++	 * 指标 = 网格亮度图的拉普拉斯能量 / 亮度总和。
++	 *
++	 * ★ 两处都是踩过坑才定下来的：
++	 *   ① 【块平均】而不是单点采样 —— 每格取 kAvg×kAvg 的平均。单像素带着
++	 *      全部传感器噪声，而噪声在位置之间是随机的：早先"每 16 像素只取
++	 *      1 个像素"的版本量出来的曲线被噪声主导（同一场景下 pos1023 的分数
++	 *      反而高于 pos512，与眼睛看到的相反）。对焦模糊的尺度远大于 4 像素，
++	 *      4×4 平均不会削掉对焦信息。
++	 *   ② 【拉普拉斯】而不是原始梯度 —— 二阶导只留细节，压掉画面里的大块
++	 *      明暗结构（黑白测试卡、灰阶梯那种大面积高对比会把一阶梯度吃满，
++	 *      对焦信号被淹没）。
++	 *   最后除以亮度总和：AGC 改变曝光/增益时分子分母同比例变化，分数不动
++	 *   —— 否则爬山会往"最亮"跑而不是往"最清晰"跑。
++	 */
++	const int x0 = w * 15 / 100;
++	const int x1 = w * 85 / 100;
++	const int y0 = h * 15 / 100;
++	const int y1 = h * 85 / 100;
++	const int gw = (x1 - x0) / kBlock;
++	const int gh = (y1 - y0) / kBlock;
++	if (gw < 3 || gh < 3)
++		return 0.0;
++
++	grid_.assign(static_cast<size_t>(gw) * gh, 0.0f);
++
++	const size_t rowBytes = static_cast<size_t>(w) * 3;
++	const int off = kBlock / 2 - kAvg / 2;     /* 每格中心取的 kAvg×kAvg 小块 */
++	for (int gy = 0; gy < gh; gy++) {
++		const int cy = y0 + gy * kBlock + off;
++		for (int gx = 0; gx < gw; gx++) {
++			const int cx = x0 + gx * kBlock + off;
++			uint32_t acc = 0;
++			for (int j = 0; j < kAvg; j++) {
++				const uint8_t *p = rgb + static_cast<size_t>(cy + j) * rowBytes +
++						   static_cast<size_t>(cx) * 3;
++				for (int i = 0; i < kAvg; i++, p += 3)
++					acc += static_cast<uint32_t>(lumaAt(p));
++			}
++			grid_[static_cast<size_t>(gy) * gw + gx] =
++				static_cast<float>(acc) / static_cast<float>(kAvg * kAvg);
++		}
++	}
++
++	double lap = 0.0;
++	double lum = 0.0;
++	for (int gy = 1; gy < gh - 1; gy++) {
++		for (int gx = 1; gx < gw - 1; gx++) {
++			const size_t o = static_cast<size_t>(gy) * gw + gx;
++			const float c = grid_[o];
++			lap += std::fabs(4.0f * c - grid_[o - 1] - grid_[o + 1] -
++					 grid_[o - gw] - grid_[o + gw]);
++			lum += c;
++		}
++	}
++	if (lum <= 0.0)
++		return 0.0;
++	return 1000.0 * lap / lum;
++}
++
++void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
++{
++	if (!rgb || w <= 0 || h <= 0)
++		return;
++	const double score = sharpness(rgb, w, h);
++
++	std::lock_guard<std::mutex> lk(m_);
++
++	/* 镜头状态描述【这一帧曝光时】的马达：上一帧我们刚发过移动指令，
++	 * 这一帧还没走到位 ⇒ MOVING；再下一帧起 STATIONARY。 */
++	lensState_ = justMoved_ ? ANDROID_LENS_STATE_MOVING : ANDROID_LENS_STATE_STATIONARY;
++	justMoved_ = false;
++
++	if (!lens_ || !lens_->usable())
++		return;
++
++	/*
++	 * ── 调试口：把马达钉在指定位置（标定/排障用）──
++	 *   setprop debug.gaokun3.camera.af.hold 700   → 停在 700，AF 不搜（报 INACTIVE）
++	 *   setprop debug.gaokun3.camera.af.hold ""    → 恢复正常 AF（-1 同义）
++	 * ★ 为什么必须留这个口子：自动搜索的"锐度曲线"分不清"焦点变了"和
++	 *   "AE 漂了"——实测同一位置 1020 在 AGC 收敛前后差 3 倍。要证明马达真的
++	 *   在动、以及焦点落在哪，唯一严谨的办法是把位置钉住逐点量图。
++	 */
++	{
++		char buf[PROP_VALUE_MAX] = {};
++		if (__system_property_get("debug.gaokun3.camera.af.hold", buf) > 0) {
++			const int v = atoi(buf);
++			holdPos_ = (lens_ && (v < lens_->minPos() || v > lens_->maxPos()))
++					   ? -1 : v;
++		} else {
++			/* ★ 属性被清空（`setprop … ""`）或从未设置 ⇒ **必须解除钉住**。
++			 *   早先这里只是"读不到就不改 holdPos_"，于是 setprop "" 之后
++			 *   马达被永久钉在上一个位置 —— 实测 A/B 实验里"放开后画面纹丝不动",
++			 *   排查半天才发现钉住根本没放开。 */
++			holdPos_ = -1;
++		}
++	}
++	if (holdPos_ >= 0) {
++		if (!hold_)
++			ALOGW("AF 被属性钉住：保持马达位置 %d，不再自动搜索", holdPos_);
++		hold_ = true;
++		scanning_ = false;
++		stableSeen_ = 0;
++		if (lens_->position() != holdPos_) {
++			if (lens_->setPosition(holdPos_)) {
++				justMoved_ = true;
++				settle_ = kSettleFrames;
++			}
++			return;
++		}
++		if (settle_ > 0) {
++			settle_--;
++			return;
++		}
++		/* ★ 钉住状态下每帧打分数 = 直接得到"位置 → 分数"曲线，
++		 *   外部脚本只要逐个 setprop 就能把整条对焦曲线标出来。 */
++		ALOGI("AF 钉住采样 pos=%d 分数=%.1f", holdPos_, score);
++		return;
++	}
++	if (hold_) {
++		ALOGI("AF 钉住解除，恢复自动搜索");
++		hold_ = false;
++	}
++
++	if (mode_ == Mode::Off)
++		return;
++
++	if (!shouldScan()) {
++		scanning_ = false;
++		return;
++	}
++
++	/*
++	 * AE 未收敛：这一帧的分数不可信（整帧 gamma 在变 ⇒ 锐度分数跟着漂）。
++	 * ★★ 只【跳过这一帧】，绝不"作废重来"：
++	 *   作废会把 step/dir/best/位置选择全部重置并立刻再挪马达，而 AGC 是
++	 *   频繁台阶式调整的（实测 12 秒内十几次）⇒ 搜索被一直打断，最后被推
++	 *   到行程端点、在一个平坦的低分平台上"收敛"（实测收敛到 896 / 34.9，
++	 *   而真峰值在 320 / 347 —— 差 10 倍。这是把"等 AE"写成了"重启搜索"的错）。
++	 *   跳过的话搜索状态原样保留，等稳定的帧接着推进，代价只是慢一点。
++	 */
++	if (!sceneStable) {
++		if (!scanning_) {
++			if (++stableSeen_ % 40 == 1)
++				ALOGI("AF 等 AE 收敛中（第 %d 帧，画面还在变）", stableSeen_);
++			return;
++		}
++		if (++stableSeen_ % 20 == 1)
++			ALOGD("AF 跳过不稳定帧（第 %d 帧）", stableSeen_);
++		return;
++	}
++	stableSeen_ = 0;
++
++	if (!scanning_) {
++		/* 连续模式：收敛后画面变了要能重新搜。
++		 * 单次对焦(triggered_)时锁定不重搜，等应用发 CANCEL/START。 */
++		if (triggered_)
++			return;
++		if (bestScore_ > 0.0 && score < bestScore_ * kDropToRescan) {
++			if (++stable_ >= kRescanFrames) {
++				ALOGI("AF 画面变化（分数 %.1f → %.1f），重新搜索",
++				      bestScore_, score);
++				startScan();
++			}
++		} else {
++			stable_ = 0;
++		}
++		return;
++	}
++
++	/* ── 搜索中 ── */
++	/*
++	 * ★ 用【均匀粗扫 + 峰附近细扫】而不是爬山：
++	 *   爬山是局部算法，实测会卡死 —— 起始 511 最佳、往 766 探到更差后反向，
++	 *   只是从"已经走坏的那一侧"往回挪（639→702→671…），**峰在另一侧的
++	 *   256~384 整片从未被探索**。行程只有 1024 步、实测约 28 fps，
++	 *   14 个探测点 ≈ 2 秒就能拿到全局峰；代价可接受，换来确定性。
++	 *   附带好处：整条"位置→分数"曲线都会打进日志，标定与排障直接看日志。
++	 */
++	const int cur = lens_->position();
++
++	/*
++	 * 流水线延迟：setPosition 之后，相机/ISP 流水线里还有 kSettleFrames 帧
++	 * 是【旧位置】曝出来的。设完位置就采信下一帧的分数 = 把"位置"和"分数"
++	 * 错配。所以刚移过就先扔掉几帧（扔掉的帧打 ALOGD，可从日志量真实延迟）。
++	 */
++	if (settle_ > 0) {
++		settle_--;
++		ALOGD("AF 等稳定：pos=%d 分数=%.1f（还需 %d 帧）", cur, score, settle_);
++		return;
++	}
++
++	/* 每个采样点都打一行（pos + 分数）——"马达到底动没动 / 焦点落在哪"的客观证据。 */
++	ALOGI("AF 采样 pos=%d 分数=%.1f（当前最佳 %d / %.1f）",
++	      cur, score, bestPos_, bestScore_);
++	if (score > bestScore_) {
++		bestScore_ = score;
++		bestPos_ = cur;
++	}
++
++	/* 取下一个【与当前位置不同】的探测点；粗扫走完就转到峰附近的细扫。 */
++	while (true) {
++		int target = -1;
++		while (sweepIdx_ < static_cast<int>(sweep_.size())) {
++			const int p = sweep_[sweepIdx_++];
++			if (p != lens_->position()) {
++				target = p;
++				break;
++			}
++		}
++		if (target >= 0) {
++			moves_++;
++			if (!lens_->setPosition(target)) {
++				finishScan();
++				return;
++			}
++			settle_ = kSettleFrames;
++			justMoved_ = true;
++			return;
++		}
++		if (fineDone_) {   /* 细扫也走完 → 收敛到最佳点 */
++			finishScan();
++			return;
++		}
++		/* 粗扫结束：在最佳点附近细扫 ±2 格，格距 = 行程/32（≈32 步）。 */
++		const int st = std::max((lens_->maxPos() - lens_->minPos()) / 32, 1);
++		sweep_.clear();
++		for (int k = -2; k <= 2; k++) {
++			const int p = bestPos_ + k * st;
++			sweep_.push_back(std::clamp(p, lens_->minPos(), lens_->maxPos()));
++		}
++		sweepIdx_ = 0;
++		fineDone_ = true;
++		ALOGI("AF 粗扫完成：最佳 %d 分数 %.1f → 细扫 ±%d", bestPos_, bestScore_, 2 * st);
++	}
++}
++
++uint8_t AutoFocus::afState() const
++{
++	std::lock_guard<std::mutex> lk(m_);
++	if (!lens_ || !lens_->usable() || mode_ == Mode::Off || hold_)
++		return ANDROID_CONTROL_AF_STATE_INACTIVE;
++	if (mode_ == Mode::Auto && !triggered_)
++		return ANDROID_CONTROL_AF_STATE_INACTIVE;
++	if (scanning_) {
++		if (mode_ == Mode::Auto || triggered_)
++			return ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
++		return ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
++	}
++	if (locked())
++		return ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
++	if (mode_ == Mode::Auto || triggered_)
++		return ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
++	return converged_ ? ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED
++			  : ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED;
++}
++
++uint8_t AutoFocus::lensState() const
++{
++	std::lock_guard<std::mutex> lk(m_);
++	return lensState_;
++}
++
++float AutoFocus::focusDistance() const
++{
++	std::lock_guard<std::mutex> lk(m_);
++	if (!lens_ || !lens_->usable())
++		return 0.0f;
++	const int lo = lens_->minPos();
++	const int hi = lens_->maxPos();
++	if (hi <= lo)
++		return 0.0f;
++	/* 标称映射（UNCALIBRATED）：行程低端 = 无穷远(0 屈光度)，高端 = 最近。
++	 * 声明为 UNCALIBRATED 后应用不该依赖它的绝对值，只要单调即可。 */
++	return kMinFocusDiopters *
++	       static_cast<float>(lens_->position() - lo) / static_cast<float>(hi - lo);
++}
++
++} /* namespace gaokun3 */
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+new file mode 100644
+index 0000000..971ec7f
+--- /dev/null
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+@@ -0,0 +1,127 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++/*
++ * gaokun3 相机 HAL —— 自动对焦（对比度检测 CDAF）。
++ *
++ * ★ 为什么只能做 CDAF：
++ *   ov13b10 的成像链路里，相位/对比度统计【没有任何一层给】——
++ *   内核只把马达当 v4l2 子设备暴露（无 AF 统计），软件 ISP（simple pipeline +
++ *   softisp）的 IPA 只有 AGC/AWB，libcamera 也不产 AF 统计。
++ *   所以唯一可用的信号就是【帧本身的清晰度】：读一帧 → 算清晰度 → 爬山搜马达位置。
++ *
++ * ★ 判据（与曝光无关）：
++ *   梯度能量 / 亮度能量 = Σ(|gx|+|gy|) / Σ(luma)，再乘 1000。
++ *   亮度整体伸缩（AGC 换曝光/增益）时分子分母同比例变，比值不动 ——
++ *   否则"越亮越清晰"会把马达一路推到曝光最好而画面最糊的位置。
++ *
++ * ★ 搜索：**确定性扫描**（不是爬山）。粗扫 kCoarsePoints 点覆盖整个行程，
++ *   再在最高分点附近细扫 ±2 格；步长与帧率都允许这么做（行程 1024 步、
++ *   实测约 28 fps ⇒ 14 个探测点 ≈ 2 秒），换来的是"一定能找到全局峰"。
++ *   ⚠️ 曾经用粗到细爬山，实测会卡死：起始点往一侧探到更差后反向，只是从
++ *   那一侧往回挪，峰在另一侧的整片区域从未被探索（收敛到 896/34.9，而真峰
++ *   在 320/347）。行程这么短、帧率这么高，没有理由用局部算法。
++ *   每个探测点的 (位置, 分数) 都会打进日志，标定与排障直接看日志。
++ */
++#pragma once
++
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++#include "AfPlatform.h"
++
++#include "Lens.h"
++
++namespace gaokun3 {
++
++class AutoFocus {
++public:
++	void attach(Lens *lens);
++
++	/* 马达可用 = 有节点且能写。不可用时对焦相关元数据一律按"定焦"如实报。 */
++	bool ready() const;
++
++	/* 来自请求（粘滞：请求里没带就沿用上一次）。ANDROID_CONTROL_AF_MODE_* */
++	void setMode(uint8_t androidAfMode);
++	/* ANDROID_CONTROL_AF_TRIGGER_*；START 起一次单次对焦，CANCEL 取消锁定。 */
++	void trigger(uint8_t androidAfTrigger);
++
++	/* 喂一帧 RGB24（libcamera 的输出，srcWidth_×srcHeight_）。
++	 * sceneStable：AE 是否已经收敛（由会话按"连续 N 帧亮度稳定"给出）。
++	 * ⚠️ 为什么必须等它：我们唯一的信号就是帧本身，AGC 还在爬的时候整帧的
++	 *    gamma/对比度都在变，锐度分数会跟着漂 —— 实测同一马达位置（1020）
++	 *   在 AGC 收敛前后能差 3 倍（612 → 211），那样的"曲线"里根本没有焦点信息。 */
++	void onFrame(const uint8_t *rgb, int w, int h, bool sceneStable);
++
++	/* 结果元数据。 */
++	uint8_t afState() const;
++	uint8_t lensState() const;
++	float focusDistance() const;      /* 屈光度（1/m），UNCALIBRATED 下的标称值 */
++
++private:
++	enum class Mode : uint8_t {
++		Off = 0,
++		Auto,
++		ContinuousPicture,
++		ContinuousVideo,
++	};
++
++	bool shouldScan() const;          /* 当前模式下该不该跑搜索 */
++	bool locked() const;              /* 单次对焦(或已触发)且已收敛 = 锁定 */
++	void startScan();
++	void finishScan();
++	void apply(int pos);
++
++	double sharpness(const uint8_t *rgb, int w, int h);
++
++	/* 搜索参数。 */
++	/* 粗扫点数（含两端）：9 点 ⇒ 0,128,256,…,1023，覆盖整个行程。 */
++	static constexpr int kCoarsePoints = 9;
++	static constexpr int kMaxMoves = 24;        /* 兜底：探测次数上限 */
++	static constexpr double kMinScore = 20.0;   /* "这场景没法对焦"（白墙）的下限；
++						     ⚠️ 量纲随指标变（拉普拉斯/亮度）。实测本机
++						     标准卡场景：真峰 347、远端平坦区 33、
++						     近端 87 ⇒ 取 20 能把"平坦低分平台"
++						     判成未合焦。要按实测再校准。 */
++	static constexpr double kDropToRescan = 0.70;   /* 连续模式：分数掉 30% 就重扫 */
++	static constexpr int kRescanFrames = 4;
++	static constexpr float kMinFocusDiopters = 10.0f;  /* 与 Metadata.cpp 声明一致 */
++	/* 降采样：网格步长 16 像素、每格内部再 4×4 平均。
++	 * ⚠️ 曾经是"每 16 像素只取 1 个像素"，那样单像素噪声全进来 —— 实测噪声
++	 * 比细节还大，曲线被噪声主导（同一场景 1023 的分数反而高于 512）。 */
++	static constexpr int kBlock = 16;
++	static constexpr int kAvg = 4;
++	/* ⚠️ 流水线延迟：setPosition 之后相机流水线里还有 3–4 帧是旧位置曝的，
++	 * 立刻用下一帧的分数就等于把"位置"和"分数"错配。必须等几帧再采样。 */
++	static constexpr int kSettleFrames = 3;
++
++	Lens *lens_ = nullptr;
++
++	mutable std::mutex m_;
++	Mode mode_ = Mode::Off;
++	bool triggered_ = false;
++
++	bool scanning_ = false;
++	bool converged_ = false;
++	/* 探测点序列（粗扫 9 点 → 峰附近细扫 5 点）与游标。
++	 * ★ 用确定性扫描而不是爬山：爬山是局部的，实测会卡在"先探到坏的那一侧"
++	 *   （反向也只是从那一侧往回挪），峰在另一侧整片探索不到。 */
++	std::vector<int> sweep_;
++	int sweepIdx_ = 0;
++	bool fineDone_ = false;
++	/* ★ 调试口：`debug.gaokun3.camera.af.hold <pos>` 把马达钉在某个位置、不搜对焦。
++	 *   标定"这个马达到底动没动 / 焦点在哪"必须靠它 —— 自动搜索的曲线分不清
++	 *   "焦点变了"和"AGC 漂了"。置 -1 或空串恢复正常 AF（见 AutoFocus.cpp）。 */
++	bool hold_ = false;
++	int holdPos_ = -1;
++	int stableSeen_ = 0;
++	int settle_ = 0;                 /* 还要等几帧才能采信这一帧的分数 */
++	std::vector<float> grid_;        /* 降采样后的亮度网格（复用，避免每帧分配） */
++	int moves_ = 0;
++	double bestScore_ = 0.0;
++	int bestPos_ = 0;
++	bool justMoved_ = false;
++	int stable_ = 0;
++	uint8_t lensState_ = ANDROID_LENS_STATE_STATIONARY;
++};
++
++} /* namespace gaokun3 */
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/Lens.h b/src/libcamera/pipeline/qcom-ife/gaokun/Lens.h
+new file mode 100644
+index 0000000..ff7079e
+--- /dev/null
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/Lens.h
+@@ -0,0 +1,69 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <functional>
++#include <deque>
++#include <ctime>
++#include <utility>
++
++namespace gaokun3 {
++
++class Lens
++{
++public:
++	void attach(std::function<int(int)> writer, int minimum, int maximum, int position)
++	{
++		writer_ = std::move(writer);
++		minimum_ = std::max(minimum, 128);
++		maximum_ = std::min(maximum, 900);
++		position_ = position;
++		failed_ = false;
++		history_ = { { 0, position } };
++	}
++
++	bool setPosition(int position)
++	{
++		if (!usable())
++			return false;
++		position = std::clamp(position, minimum_, maximum_);
++		if (writer_(position)) {
++			failed_ = true;
++			return false;
++		}
++		position_ = position;
++		timespec timestamp{};
++		clock_gettime(CLOCK_MONOTONIC, &timestamp);
++		history_.emplace_back(static_cast<uint64_t>(timestamp.tv_sec) * 1000000000ULL +
++					     timestamp.tv_nsec, position);
++		if (history_.size() > 64)
++			history_.pop_front();
++		return true;
++	}
++
++	bool available() const { return writer_ && maximum_ > minimum_; }
++	bool usable() const { return available() && !failed_; }
++	void reset() { failed_ = false; }
++	bool failed() const { return failed_; }
++	int minPos() const { return minimum_; }
++	int maxPos() const { return maximum_; }
++	int position() const { return position_; }
++	int positionAt(uint64_t timestamp) const
++	{
++		for (auto sample = history_.rbegin(); sample != history_.rend(); ++sample) {
++			if (sample->first <= timestamp)
++				return sample->second;
++		}
++		return history_.empty() ? position_ : history_.front().second;
++	}
++
++private:
++	std::function<int(int)> writer_;
++	int minimum_ = 128;
++	int maximum_ = 900;
++	int position_ = 128;
++	bool failed_ = false;
++	std::deque<std::pair<uint64_t, int>> history_;
++};
++
++}

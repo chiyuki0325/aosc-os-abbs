@@ -1,0 +1,340 @@
+From 896d7e671124bd3788d1b962520bc1a530f7f235 Mon Sep 17 00:00:00 2001
+From: Kirikaze Chiyuki <me@chyk.ink>
+Date: Sat, 14 Nov 2026 11:10:29 +0800
+Subject: [PATCH 34/34] test: qcom-ife: exercise Gaokun autofocus without
+ camera hardware
+
+Cover synthetic packed RAW10 phase, delayed contrast and gradient curves, hybrid refinement, score-source changes, missing RAW, pause/cancel/manual controls, motor failure and startup-only Continuous controls.
+---
+ test/pipeline/meson.build        |   6 +
+ test/pipeline/qcom-ife-focus.cpp | 304 +++++++++++++++++++++++++++++++
+ 2 files changed, 310 insertions(+)
+ create mode 100644 test/pipeline/qcom-ife-focus.cpp
+
+diff --git a/test/pipeline/meson.build b/test/pipeline/meson.build
+index c1f4ee9..8ce711e 100644
+--- a/test/pipeline/meson.build
++++ b/test/pipeline/meson.build
+@@ -4,6 +4,12 @@ pipeline_tests = [
+     {'name': 'duplicate_camera_id', 'sources': ['duplicate_camera_id.cpp']},
+ ]
+ 
++if pipelines.contains('qcom-ife')
++    pipeline_tests += [
++        {'name': 'qcom-ife-focus', 'sources': ['qcom-ife-focus.cpp']},
++    ]
++endif
++
+ foreach test : pipeline_tests
+     exe = executable(test['name'], test['sources'],
+                      dependencies : libcamera_private,
+diff --git a/test/pipeline/qcom-ife-focus.cpp b/test/pipeline/qcom-ife-focus.cpp
+new file mode 100644
+index 0000000..1de03d7
+--- /dev/null
++++ b/test/pipeline/qcom-ife-focus.cpp
+@@ -0,0 +1,304 @@
++#include <cmath>
++#include <deque>
++#include <iostream>
++#include <limits>
++#include <stdexcept>
++#include <vector>
++
++#include <libcamera/control_ids.h>
++
++#include "../../src/libcamera/pipeline/qcom-ife/focus.h"
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace gaokun3;
++
++namespace {
++
++void require(bool condition, const char *message)
++{
++	if (!condition)
++		throw std::runtime_error(message);
++}
++
++struct Fixture {
++	Lens lens;
++	AutoFocus af;
++	int writes = 0;
++	int position = 450;
++	bool fail = false;
++	std::vector<uint8_t> image = std::vector<uint8_t>(128 * 128, 128);
++	std::deque<int> history = std::deque<int>(4, 450);
++
++	Fixture()
++	{
++		lens.attach([this](int next) {
++			require(next >= 128 && next <= 900, "unsafe motor code");
++			require(std::abs(next - position) <= 150, "motor jump exceeds 150");
++			writes++;
++			if (fail)
++				return -EIO;
++			position = next;
++			return 0;
++		}, 0, 1023, position);
++		af.attach(&lens);
++	}
++
++	void frame(int peak = 350, bool flat = false, bool stable = true, double gain = 12.0,
++		   const RawFrame *raw = nullptr)
++	{
++		int captured = history.front();
++		history.pop_front();
++		double distance = (captured - peak) / 90.0;
++		double score = flat ? 100.0 : 20.0 + 1000.0 * std::exp(-distance * distance);
++		if (gain < 6.0) {
++			double amplitude = flat ? 0.0 : 5.0 + 70.0 * std::exp(-distance * distance / 2.0);
++			for (int row = 0; row < 128; row++) {
++				for (int column = 0; column < 128; column++)
++					image[row * 128 + column] = 128 +
++						amplitude * std::sin(column * 0.5) * std::cos(row * 0.4);
++			}
++		}
++		af.onFrame(image.data(), 128, 128, 128, stable, raw, score, gain);
++		history.push_back(position);
++	}
++
++	void frames(unsigned int count, int peak = 350, bool flat = false, bool stable = true)
++	{
++		while (count--)
++			frame(peak, flat, stable);
++	}
++};
++
++std::vector<uint8_t> phasePixels(double shift)
++{
++	constexpr int width = 1024;
++	constexpr int height = 256;
++	constexpr int stride = width * 5 / 4;
++	std::vector<uint8_t> pixels(stride * height);
++	auto set = [&](int column, int row, int value) {
++		uint8_t *group = pixels.data() + row * stride + column / 4 * 5;
++		int channel = column % 4;
++		group[channel] = value >> 2;
++		group[4] = (group[4] & ~(3 << (2 * channel))) |
++			   ((value & 3) << (2 * channel));
++	};
++	auto signal = [](int sample) {
++		uint32_t value = static_cast<uint32_t>(sample + 42) * 747796405U + 2891336453U;
++		value = ((value >> ((value >> 28) + 4)) ^ value) * 277803737U;
++		return 100 + static_cast<int>(((value >> 22) ^ value) % 800);
++	};
++	for (int blockRow = 0; blockRow < height / 32; blockRow++) {
++		for (int pair = 0; pair < 4; pair++) {
++			int row = blockRow * 32 + pair * 8 + 1;
++			int column = pair % 2 ? 2 : 10;
++			int direction = pair % 2 ? -1 : 1;
++			for (int sample = 0; sample < width / 16; sample++) {
++				int pixel = sample / 2 * 32 + column + sample % 2 * 16;
++				double offset = sample - shift * direction;
++				int lower = std::floor(offset);
++				double fraction = offset - lower;
++				set(pixel, row, signal(sample));
++				set(pixel, row + 4,
++				    signal(lower) * (1.0 - fraction) + signal(lower + 1) * fraction);
++			}
++		}
++	}
++	return pixels;
++}
++
++void phaseTests()
++{
++	std::vector<uint8_t> pixels(1280 * 256);
++	RawFrame raw{ pixels.data(), 1280, 1024, 256 };
++	require(!measurePhase(raw, 0, 0, 1, 1).valid, "flat RAW accepted");
++	for (int shift : { -2, 0, 2 }) {
++		pixels = phasePixels(shift);
++		raw.data = pixels.data();
++		auto result = measurePhase(raw, 0, 0, 1, 1);
++		require(result.valid && result.confidence > 0.5, "synthetic phase not trusted");
++		require(std::abs(result.disparity - shift) < 0.15, "wrong phase sign or shift");
++	}
++	require(!measurePhase(raw, 0.8f, 0.8f, 0.1f, 0.1f).valid, "inverted ROI accepted");
++	require(!measurePhase(raw, NAN, 0, 1, 1).valid, "nonfinite ROI accepted");
++	raw.stride = 1;
++	require(!measurePhase(raw, 0, 0, 1, 1).valid, "short RAW stride accepted");
++
++	Fixture hybrid;
++	hybrid.af.setPhaseAvailable(true);
++	hybrid.af.setMode(ANDROID_CONTROL_AF_MODE_AUTO);
++	hybrid.af.trigger(ANDROID_CONTROL_AF_TRIGGER_START);
++	for (unsigned int frame = 0; frame < 200; frame++) {
++		auto phase = phasePixels((hybrid.history.front() - 350) / 300.0);
++		RawFrame reading{ phase.data(), 1280, 1024, 256 };
++		hybrid.frame(350, false, true, 12.0, &reading);
++	}
++	require(hybrid.af.afState() == ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED &&
++		std::abs(hybrid.position - 350) <= 25, "hybrid phase/contrast missed focus");
++}
++
++void scanTests()
++{
++	for (int peak : { 180, 350, 780 }) {
++		Fixture fixture;
++		fixture.af.setMode(ANDROID_CONTROL_AF_MODE_AUTO);
++		fixture.frames(20);
++		require(!fixture.writes, "Auto moved before trigger");
++		fixture.af.trigger(ANDROID_CONTROL_AF_TRIGGER_START);
++		fixture.frames(400, peak);
++		require(fixture.af.afState() == ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED,
++			"textured curve did not focus");
++		require(std::abs(fixture.position - peak) <= 25, "wrong contrast peak");
++		int writes = fixture.writes;
++		fixture.frames(30, 900);
++		require(fixture.writes == writes, "single AF did not hold its result");
++		fixture.af.trigger(ANDROID_CONTROL_AF_TRIGGER_CANCEL);
++		require(fixture.af.afState() == ANDROID_CONTROL_AF_STATE_INACTIVE,
++			"cancel did not return Auto to idle");
++	}
++	Fixture flat;
++	flat.af.setMode(ANDROID_CONTROL_AF_MODE_AUTO);
++	flat.af.trigger(ANDROID_CONTROL_AF_TRIGGER_START);
++	flat.frames(400, 350, true);
++	require(flat.af.afState() == ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED,
++		"textureless curve reported focused");
++	Fixture bright;
++	bright.af.setMode(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++	for (unsigned int frame = 0; frame < 400; frame++)
++		bright.frame(350, false, true, 1.0);
++	require(bright.af.afState() == ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED &&
++		std::abs(bright.position - 350) <= 25, "bright gradient curve did not focus");
++	bright.frames(400);
++	require(bright.af.afState() == ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED,
++		"gain-driven score source switch did not settle");
++	bright.frames(400, 780);
++	require(std::abs(bright.position - 780) <= 25, "continuous AF did not follow new target");
++
++	Fixture missingRaw;
++	missingRaw.af.setPhaseAvailable(true);
++	missingRaw.af.setMode(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++	missingRaw.frames(400);
++	require(missingRaw.af.afState() == ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED,
++		"missing RAW did not fall back to contrast");
++
++	Fixture unstable;
++	unstable.af.setMode(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++	unstable.frames(40, 350, false, false);
++	require(!unstable.writes, "scan moved while AE unstable");
++	unstable.frames(400);
++	require(unstable.af.afState() == ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED,
++		"scan did not resume after AE settled");
++
++	Fixture failed;
++	failed.fail = true;
++	failed.af.setMode(ANDROID_CONTROL_AF_MODE_AUTO);
++	failed.af.trigger(ANDROID_CONTROL_AF_TRIGGER_START);
++	failed.frames(100);
++	require(failed.writes == 1 && !failed.af.ready(), "motor failure did not stop writes");
++	require(failed.af.afState() != ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED,
++		"motor failure reported focus success");
++}
++
++void pauseAndManualTests()
++{
++	Fixture fixture;
++	fixture.af.setMode(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++	fixture.frames(15);
++	fixture.af.pause(true);
++	int writes = fixture.writes;
++	int state = fixture.af.afState();
++	fixture.af.setRegion(0.2f, 0.2f, 0.6f, 0.6f);
++	fixture.frames(40);
++	require(fixture.writes == writes && fixture.af.pauseState() == 2,
++		"Immediate pause moved lens");
++	require(fixture.af.afState() == state, "paused AF changed state after a region request");
++	fixture.af.resume();
++	fixture.af.pause(false);
++	fixture.frames(400);
++	require(fixture.af.pauseState() == 2, "Deferred pause did not settle");
++	writes = fixture.writes;
++	fixture.frames(40, 780);
++	require(writes == fixture.writes, "Deferred pause rescanned");
++	fixture.af.resume();
++	require(fixture.af.pauseState() == 0, "Resume remained paused");
++	fixture.af.setMode(ANDROID_CONTROL_AF_MODE_OFF);
++	fixture.af.setManualFocus(10.0f);
++	fixture.frames(30);
++	require(fixture.position == 900, "manual focus missed safe maximum");
++	fixture.af.setManualFocus(0.0f);
++	fixture.frames(30);
++	require(fixture.position == 128, "manual focus missed safe minimum");
++	require(fixture.af.afState() == ANDROID_CONTROL_AF_STATE_INACTIVE,
++		"manual focus did not report idle");
++}
++
++void interfaceTests()
++{
++	int writes = 0;
++	Lens lens;
++	lens.attach([&](int) { writes++; return 0; }, 0, 1023, 450);
++	QcomIfeFocus focus(std::move(lens));
++	const Rectangle full(0, 0, 4000, 3000);
++	focus.configure(full, full, false, {}, 0);
++	ControlInfoMap::Map map;
++	focus.addControls(map);
++	require(map.contains(&controls::AfMode) && map.contains(&controls::AfPause),
++		"missing standard AF controls");
++	ControlList initial(controls::controls);
++	initial.set(controls::AfMode, controls::AfModeContinuous);
++	focus.start(initial);
++	ControlList empty(controls::controls);
++	ControlList metadata(controls::controls);
++	focus.process(empty, metadata, nullptr, nullptr, nullptr, full);
++	require(metadata.get(controls::AfMode) == controls::AfModeContinuous &&
++		metadata.get(controls::AfState) == controls::AfStateScanning,
++		"Continuous supplied only at start was lost");
++	auto ipa = focus.ipaControls(empty, Rectangle(1000, 750, 2000, 1500));
++	require(ipa.get(controls::AfWindows)->front() == Rectangle(1300, 975, 1400, 1050),
++		"BF default window ignored visible crop");
++	ControlList automatic(controls::controls);
++	automatic.set(controls::AfMode, controls::AfModeAuto);
++	focus.process(automatic, metadata, nullptr, nullptr, nullptr, full);
++	require(metadata.get(controls::AfState) == controls::AfStateIdle,
++		"continuous-to-Auto carried Android trigger semantics");
++	automatic.set(controls::AfTrigger, controls::AfTriggerStart);
++	focus.process(automatic, metadata, nullptr, nullptr, nullptr, full);
++	require(metadata.get(controls::AfState) == controls::AfStateScanning,
++		"Auto trigger not translated");
++	automatic.set(controls::AfTrigger, controls::AfTriggerCancel);
++	focus.process(automatic, metadata, nullptr, nullptr, nullptr, full);
++	require(metadata.get(controls::AfState) == controls::AfStateIdle,
++		"Auto cancel not translated");
++	require(!writes, "control-only requests moved lens before a frame");
++	focus.stop();
++	focus.start(empty);
++	focus.process(empty, metadata, nullptr, nullptr, nullptr, full);
++	require(metadata.get(controls::AfMode) == controls::AfModeManual,
++		"restart retained previous AF mode");
++	QcomIfeFocus fixed;
++	map.clear();
++	fixed.addControls(map);
++	require(map.empty(), "fixed-focus camera advertised AF");
++}
++
++}
++
++class QcomIfeFocusTest : public Test
++{
++	int run() override
++	{
++		try {
++			phaseTests();
++			scanTests();
++			pauseAndManualTests();
++			interfaceTests();
++		} catch (const std::exception &error) {
++			std::cerr << error.what() << std::endl;
++			return TestFail;
++		}
++		return TestPass;
++	}
++};
++
++TEST_REGISTER(QcomIfeFocusTest)

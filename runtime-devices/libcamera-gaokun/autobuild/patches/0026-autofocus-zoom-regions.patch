@@ -1,0 +1,89 @@
+From ed8f378c87f7f9e809fca253037e72d4ac936b64 Mon Sep 17 00:00:00 2001
+From: Akisaira <akisaira@outlook.com>
+Date: Wed, 11 Nov 2026 18:02:23 +1100
+Subject: [PATCH 26/34] =?UTF-8?q?=E7=9B=B8=E6=9C=BA=EF=BC=9A=E6=95=B0?=
+ =?UTF-8?q?=E7=A0=81=E5=8F=98=E7=84=A6?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+原来最大数码变焦报1.0，应用的双指缩放和变焦条都不可用。现在声明4倍：每个请求读SCALER_CROP_REGION，大小限制在视场的1/4到全部之间，居中（CENTER_ONLY）。交付和拍照都从画面中心裁出这个大小，再缩放到各路流，结果回报实际的裁剪区域。用CONTROL_ZOOM_RATIO的应用由cameraserver换算成裁剪区域（HAL不声明ZOOM_RATIO_RANGE）。
+
+应用没给对焦区域时，默认区域取可见部分中间的70%，跟着变焦走，否则放大后默认区域大半落在画面外。默认区域随变焦变化时不重新搜索（数码变焦不改变物距），只换清晰度分数的基准；搜索进行中先不换。
+
+放大由CPU双线性完成：后摄1080p预览加录像，provider在1倍时约占单核21%，2倍约35%，4倍约32%。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported-from: gaokun-android 07674e45dcc27ba1fe829f899283a02f27cc17a5
+Port-scope: AutoFocus and PhaseDetect only; preserve the AF history.
+Port-adaptation: Relocate the portable algorithms into qcom-ife/gaokun.
+---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.cpp    | 19 +++++++++++++++++--
+ .../pipeline/qcom-ife/gaokun/AutoFocus.h      |  7 ++++++-
+ 2 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+index 9f418de..171ae4c 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+@@ -707,7 +707,20 @@ void AutoFocus::applyRegion(float x0, float y0, float x1, float y1, bool tap)
+ 	std::lock_guard<std::mutex> lk(m_);
+ 	if (std::equal(region, region + 4, region_))
+ 		return;
++	if (!tap && defaultRegion_) {
++		/*
++		 * 默认区域跟着变焦走（clearRegion() 每个请求都调）。数码变焦不改变
++		 * 物距，不必重新搜索，只换分数的基准；搜索进行中先不换，免得一次
++		 * 搜索的分数来自不同的区域，等下一个请求再换。
++		 */
++		if (scanning_)
++			return;
++		std::copy(region, region + 4, region_);
++		refScore_ = -1.0;
++		return;
++	}
+ 	std::copy(region, region + 4, region_);
++	defaultRegion_ = !tap;
+ 	ALOGI("AF 区域 (%.2f,%.2f)-(%.2f,%.2f)", region_[0], region_[1], region_[2], region_[3]);
+ 	regionChanged(tap);
+ }
+@@ -720,9 +733,11 @@ void AutoFocus::region(float out[4]) const
+ 
+ /* Back to the default region is not a tap: a CONTINUOUS_VIDEO START during
+  * that scan locks at once. */
+-void AutoFocus::clearRegion()
++/* 默认区域取 (x0, y0)–(x1, y1)（变焦后的可见部分）中间的 70%。 */
++void AutoFocus::clearRegion(float x0, float y0, float x1, float y1)
+ {
+-	applyRegion(0.15f, 0.15f, 0.85f, 0.85f, false);
++	const float mx = (x1 - x0) * 0.15f, my = (y1 - y0) * 0.15f;
++	applyRegion(x0 + mx, y0 + my, x1 - mx, y1 - my, false);
+ }
+ 
+ /* Caller holds the lock. In AUTO the app's next trigger searches the new
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+index 12889fd..56ea588 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+@@ -96,7 +96,11 @@ public:
+ 	/* AF region as fractions of the frame (x0, y0, x1, y1), or none: the
+ 	 * central 70%. A change starts a new search. */
+ 	void setRegion(float x0, float y0, float x1, float y1);
+-	void clearRegion();
++	/*
++	 * 应用没给区域：取画面可见部分（x0, y0, x1, y1，画面的比例；不变焦时是
++	 * 整幅）中间的 70%。
++	 */
++	void clearRegion(float x0 = 0.0f, float y0 = 0.0f, float x1 = 1.0f, float y1 = 1.0f);
+ 	/*
+ 	 * 手动对焦（AF 模式 OFF）：镜头移到这个距离（屈光度，LENS_FOCUS_DISTANCE），
+ 	 * 刻度同 focusDistance()，像搜索一样分步移动。
+@@ -245,6 +249,7 @@ private:
+ 	int otherSource_ = 0;            /* 连续几帧的分数来自另一种来源 */
+ 	/* AF region in fractions of the frame; default the central 70%. */
+ 	float region_[4] = { 0.15f, 0.15f, 0.85f, 0.85f };
++	bool defaultRegion_ = true;      /* region_ 是默认区域，不是应用给的 */
+ 	/* ★ 调试口：`debug.gaokun3.camera.af.hold <pos>` 把马达钉在某个位置、不搜对焦。
+ 	 *   标定"这个马达到底动没动 / 焦点在哪"必须靠它 —— 自动搜索的曲线分不清
+ 	 *   "焦点变了"和"AGC 漂了"。置 -1 或空串恢复正常 AF（见 AutoFocus.cpp）。 */

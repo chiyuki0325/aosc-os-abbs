@@ -1,0 +1,120 @@
+From 2ee7bcddee3cdea0b6cde73cf5455354c64a3e40 Mon Sep 17 00:00:00 2001
+From: Akisaira <akisaira@outlook.com>
+Date: Wed, 11 Nov 2026 19:55:35 +1100
+Subject: [PATCH 32/34] =?UTF-8?q?=E7=9B=B8=E6=9C=BA=EF=BC=9A=E6=B3=A8?=
+ =?UTF-8?q?=E9=87=8A=E4=B8=8E=E6=96=87=E6=A1=A3=E6=8C=89=E7=8E=B0=E5=9C=A8?=
+ =?UTF-8?q?=E7=9A=84=E8=A1=8C=E4=B8=BA=E6=9B=B4=E6=AD=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- README与架构文档：IFE有拜耳域的ABF降噪，原来写成“不做降噪”；照片的色度模糊强度固定，只有亮度ε滤波的门限按噪声估计；预览要从FULL裁剪的请求也带FULL缓冲，与数码变焦一条一致。
+- AutoFocus.h文件头的相位重扫说明改为“错位相对pdRef_的变化”，并列出不按相位重扫的三种情形；kPdConfirmRise按.cpp说明三点平坦时仍做抛物线细调；“偏差超过两步就不按相位重扫”的理由改为相位对这个场景不可靠。
+- 删除软件ISP时代的注释（多线程去拜耳的帧率、去拜耳的边框列、soft ISP的IPA），按硬件ISP改写；Metadata.h里templateSupported()的说明按声明MANUAL_SENSOR后提供MANUAL模板改写；Session.h里stream_尺寸的说明按单路、两路改写。
+- 注释里去掉调参的日期与经过、内部编号，只留数值的依据。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported-from: gaokun-android 35415244eba0369453a9f6d3e68d7789e9137fb6
+Port-scope: AutoFocus and PhaseDetect only; preserve the AF history.
+Port-adaptation: Relocate the portable algorithms into qcom-ife/gaokun.
+---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.cpp    |  6 ++---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.h      | 26 +++++++++++--------
+ 2 files changed, 18 insertions(+), 14 deletions(-)
+
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+index 4ec9500..f3323c3 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+@@ -288,7 +288,7 @@ double AutoFocus::gradientEnergy(const uint8_t *y, int w, int h, int stride, con
+ 		return 0.0;
+ 	/*
+ 	 * 差分距离随画面宽度：相邻像素差在全尺寸画面上反映的是最细一级的细节和噪声，
+-	 * 失焦对它影响小。11-10 对着文字逐点钉住马达：4208 宽的画面隔 1 像素时偏离峰
++	 * 失焦对它影响小。对着文字逐点钉住马达测得：4208 宽的画面隔 1 像素时偏离峰
+ 	 * 20 码只低 3%，隔 4 像素低 7%；1952 宽的画面隔 1–2 像素低 9%。
+ 	 */
+ 	/* IFE 变焦时画面只是视场的一部分：按整个视场的等效宽度取（放大到 1:1 传感器像素时与全尺寸画面相同） */
+@@ -827,8 +827,8 @@ void AutoFocus::onFrame(const uint8_t *pixels, int w, int h, int stride, bool sc
+ 			if (pdDonePos_ >= 0) {
+ 				/*
+ 				 * 相位的结果经对比度确认过：合焦（抛物线细调在 finishScan()）。峰离
+-				 * 相位的结果超过两个细扫步长时，相位对这个场景有偏差，之后不按相位
+-				 * 重扫（否则停在对比度峰上时相位一直报失焦，扫个不停）。
++				 * 相位的结果超过两个细扫步长时，相位对这个场景偏差大，它的读数不当真：
++				 * 之后不按相位重扫，只靠对比度。
+ 				 */
+ 				pdRescanOk_ = std::abs(bestPos_ - pdDonePos_) <= 2 * kFineStep;
+ 				ALOGI("AF contrast peak %d, phase result %d%s", bestPos_, pdDonePos_,
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+index 4fd9f5d..c0e8d40 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+@@ -43,9 +43,12 @@
+  * the contrast sweep, from where the lens is, when the disparity is not
+  * trustworthy (featureless scene), the target is outside the sweep range, or
+  * it does not settle within kPdMaxSteps moves. In the continuous modes a
+- * disparity above kPdRescan also starts a new search, unless the last phase
+- * search fell back for one of those three reasons (running out of RAW frames,
+- * e.g. in a binned configuration, does not count).
++ * disparity that moved more than kPdRescan away from the one measured where
++ * the last search left the lens (pdRef_) also starts a new search, unless
++ * phase is not trusted there: that search fell back for one of those three
++ * reasons (running out of RAW frames, e.g. in a binned configuration, does not
++ * count), its contrast peak ended more than two fine steps from the phase
++ * result, or no reading brackets the final position.
+  */
+ #pragma once
+ 
+@@ -82,7 +85,7 @@ public:
+ 	 * 分数的来源：
+ 	 * - 硬件 ISP 的 NV12：增益不高时用 AF 区域里亮度的梯度能量（gradientEnergy()），
+ 	 *   增益高（≥ kFoMGainOn，回到 ≤ kFoMGainOff 才换回）且有 FocusFoM 时用 hwScore，
+-	 *   即硬件 ISP 对焦统计在 AF 区域上算出的 FocusFoM。11-10 逐点钉住马达实测：亮处
++	 *   即硬件 ISP 对焦统计在 AF 区域上算出的 FocusFoM。逐点钉住马达测得：亮处
+ 	 *   文字上梯度能量偏离峰 20 码低 7–9%，FocusFoM 只低 2–3%；暗处（ISO 1550）白墙上
+ 	 *   没有焦点信号，梯度能量被噪声主导，画面一变就跳 2–3 倍，FocusFoM 约 1.4 倍。块平均
+ 	 *   的拉普拉斯对文字只差约 5%（块平均把细节平均掉了），不用。
+@@ -156,8 +159,8 @@ private:
+ 
+ 	/* 搜索参数。 */
+ 	/*
+-	 * 扫描范围与步长（马达码值）。后摄马达在 0–128 推不动（弹簧预压，11-10 实测这一段
+-	 * FoM 完全相同），从 128 起扫，第一个点才真的动了镜头。
++	 * 扫描范围与步长（马达码值）。后摄马达在 0–128 推不动（弹簧预压，这一段 FoM
++	 * 完全相同），从 128 起扫，第一个点才真的动了镜头。
+ 	 */
+ 	static constexpr int kLensLow = 128;
+ 	static constexpr int kLensHigh = 900;
+@@ -189,15 +192,16 @@ private:
+ 	static constexpr int kPdMaxSteps = 4;
+ 	/*
+ 	 * 相位判定合焦后用对比度精调（混合对焦）：相位的容差 kPdDone 约合 20–40 码，而屏幕
+-	 * 文字上偏离峰 20 码清晰度就掉约 25%（11-10 逐点钉住马达实测），只靠相位拍出来发虚。
++	 * 文字上偏离峰 20 码清晰度就掉约 25%（逐点钉住马达测得），只靠相位拍出来发虚。
+ 	 * 在相位的结果两侧各采一个点（±kFineStep），峰不在中间就沿更高的一侧细扫到峰，
+ 	 * 再抛物线细调。三点里最好的不比最差的高出 kPdConfirmRise 倍（没有纹理，比如
+-	 * 白墙）：对比度靠不住，停在相位的结果。连续模式里因画面变化而重搜、相位在原位置
++	 * 白墙）：对比度靠不住，不再细扫，停在相位的结果附近（仍按这三点的抛物线细调，
++	 * 最多半步）。连续模式里因画面变化而重搜、相位在原位置
+ 	 * 就判定合焦时不精调：镜头不动，放着不动时不会反复前后挪。
+ 	 */
+ 	static constexpr double kPdConfirmRise = 1.04;
+ 	/*
+-	 * 硬件分数：峰值至少是最低采样点的这么多倍才算可对焦。后摄 11-10 实测（FocusFoM，
++	 * 硬件分数：峰值至少是最低采样点的这么多倍才算可对焦。后摄实测（FocusFoM，
+ 	 * 1920x1080）：没有纹理时只有噪声，逐帧比值 1.02–1.03，扫描中 AE 漂移时可到约
+ 	 * 1.1；光滑乳胶漆白墙 1.23–1.36（看最低采样点落在哪）；室内场景约 2.4 倍，文字页
+ 	 * 约 5.3 倍。取 1.15，在噪声与弱纹理之间。
+@@ -213,8 +217,8 @@ private:
+ 	static constexpr int kHwSourceFrames = 3;
+ 	/*
+ 	 * 改用 FocusFoM / 换回梯度能量的模拟增益，带回差。只有真正暗（约 ISO 1000 以上）才
+-	 * 改用 FocusFoM：11-10 先试 4.5/3.5，室内灯光下增益正落在附近，十几秒里来回切了
+-	 * 五六次，每次都重新搜索。
++	 * 改用 FocusFoM：取 4.5/3.5 时室内灯光下的增益正落在附近，十几秒里来回切五六次，
++	 * 每次都重新搜索。
+ 	 */
+ 	static constexpr double kFoMGainOn = 10.0;
+ 	static constexpr double kFoMGainOff = 6.0;

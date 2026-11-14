@@ -1,0 +1,281 @@
+From ba91a7f46a97e15f2997ca44a360744797fb542d Mon Sep 17 00:00:00 2001
+From: Vahiru <nekovahiru@gmail.com>
+Date: Thu, 24 Sep 2026 00:39:50 +0800
+Subject: [PATCH 20/34] =?UTF-8?q?=E7=9B=B8=E6=9C=BA=20HAL=EF=BC=9A?=
+ =?UTF-8?q?=E4=BF=AE=E6=8E=89=20PR=20#6=20=E5=AE=A1=E9=98=85=E5=87=BA?=
+ =?UTF-8?q?=E7=9A=84=2014=20=E5=A4=84=E9=97=AE=E9=A2=98=EF=BC=88=E7=BB=B4?=
+ =?UTF-8?q?=E6=8A=A4=E8=80=85=E6=8E=A5=E6=89=8B=EF=BC=89=EF=BC=8C=E5=B9=B6?=
+ =?UTF-8?q?=E5=8A=A0=E5=BA=94=E7=94=A8=E8=A7=86=E8=A7=92=E7=9A=84=E5=86=92?=
+ =?UTF-8?q?=E7=83=9F=E6=B5=8B=E8=AF=95?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+对焦（AutoFocus / Session）
+- AF_STATE / LENS_STATE / LENS_FOCUS_DISTANCE 真正写进每帧结果（初版算好了却从没填，应用永远看到 INACTIVE）
+- 状态机按 CaptureResult 文档：AUTO 不触发不动镜头；连续拍照收到 START 立刻锁（不再重扫 2 s）、
+  连续视频 START 立刻结束扫描；连续模式不报 ACTIVE_SCAN
+- 连续模式重扫判据：相对收敛后基准分数，涨跌都算 + 绝对下限；finishScan 挪回峰值后先等流水线；
+  kMaxMoves 真正生效；钉住放开后重搜
+
+请求/结果（Session）
+- processCaptureRequest 全收或返回错误（框架对"OK 但只处理 n/N"会弹掉整批在途簿记，
+  AidlCamera3Device.cpp:1322-1349 / Camera3Device.cpp:3546-3589）；FMQ 设置不论成败都先读走
+- libcamera 撤销的帧按合同报 ERROR_REQUEST + 缓冲 ERROR（ErrorCode.aidl:33-39），补闪光灯计数
+- 设置为空 = 沿用上一帧（stripTriggers 去掉一次性触发）：连拍/重复请求的 JPEG 方向与质量不再丢
+- 不认识的完成回调直接返回；Request 读完即还池（在交结果之前）；只收本次配置的 Request
+- 删掉生产代码里的临时诊断（无锁读 deque）
+
+其它
+- 模板按 RequestTemplate 枚举名比较（初版 ZSL/MANUAL 编号记错）
+- isStreamCombinationSupported 与 configureStreams 共用一个判据，与 MAX_NUM_OUTPUT_STREAMS {0,2,1} 一致
+- Lens：dw9714 在打开子设备时上电（dw9714.c:91-105），去掉无效的 STREAMON；lens-probe 不再在 info 时挪马达、
+  恢复真正的原值、"读回"如实标成控件缓存值
+- 朝向：撤销 PR 对 0032 的就地修改，新增 patches/0049（前 90 / 后 270，待目视确认）
+- libcamera.h 由 gen-libcamera-sources.sh 从上游生成并断言，删掉手写副本；补上未定义的 warn
+- 删掉 docs/ 里过时的 1809 行自包含补丁（照它 apply 会回退修复）
+
+验证（设备 192.168.10.239，bind-mount 新 HAL，未重启）
+- 新工具 gaokun3-ncam-smoke（NDK Camera2，走 cameraserver，读应用会读的键；不落盘任何图像）：
+  后摄 15/15 PASS（连续对焦 PASSIVE_SCAN→PASSIVE_FOCUSED、START 33 ms 锁定、AUTO INACTIVE→ACTIVE_SCAN→FOCUSED_LOCKED、
+  重复请求 3 张 JPEG 全部旋转），前摄 PASS，129/141 个结果 0 帧失败
+- 出流中途 kill -9 客户端：binderDied → 会话干净关闭，随后重跑 PASS
+- PR 自带 test-jpeg-rotation.py 55/55
+- ⬜ 朝向（0049）要人眼看；本机当前是 RUNNING_LOCKED（未解锁），应用层实测等用户
+
+Ported-from: gaokun-android 6cfbaf6536fd4b048abe855411146422a297cb72
+Port-scope: AutoFocus and PhaseDetect only; preserve the AF history.
+Port-adaptation: Relocate the portable algorithms into qcom-ife/gaokun.
+---
+ .../pipeline/qcom-ife/gaokun/AutoFocus.cpp    | 116 +++++++++++++-----
+ .../pipeline/qcom-ife/gaokun/AutoFocus.h      |   9 +-
+ 2 files changed, 90 insertions(+), 35 deletions(-)
+
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+index 6f86fc2..44eefe6 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.cpp
+@@ -43,11 +43,6 @@ bool AutoFocus::shouldScan() const
+ 	}
+ }
+ 
+-bool AutoFocus::locked() const
+-{
+-	return triggered_ && converged_;
+-}
+-
+ void AutoFocus::setMode(uint8_t androidAfMode)
+ {
+ 	Mode nm = Mode::Off;
+@@ -76,23 +71,46 @@ void AutoFocus::setMode(uint8_t androidAfMode)
+ 	scanning_ = false;
+ 	converged_ = false;
+ 	stable_ = 0;
+-	if (nm != Mode::Off)
++	refScore_ = -1.0;
++	/* 只有连续模式自己开始搜；AUTO 要等应用发 AF_TRIGGER=START（camera3 的 AUTO 状态机：
++	 * 没有触发就停在 INACTIVE，镜头不动）。 */
++	if (nm == Mode::ContinuousPicture || nm == Mode::ContinuousVideo)
+ 		startScan();
+ }
+ 
+ void AutoFocus::trigger(uint8_t androidAfTrigger)
+ {
+ 	std::lock_guard<std::mutex> lk(m_);
++	/*
++	 * 按 CaptureResult 文档里各模式的 AF 状态机（ANDROID_CONTROL_AF_STATE 那几张表）：
++	 *   AUTO             START → ACTIVE_SCAN → FOCUSED/NOT_FOCUSED_LOCKED；CANCEL → INACTIVE。
++	 *   CONTINUOUS_PIC   START：正在扫 → 扫完再锁；没在扫 → 按当前结果【立刻】锁。
++	 *   CONTINUOUS_VIDEO START：立刻结束当前扫描并锁。
++	 *   连续模式 CANCEL → 解锁、恢复连续对焦（不清掉已有的合焦结果）。
++	 * ⚠️ 旧实现在连续模式下收到 START 也从头扫满全程（约 2 秒快门延迟，且报了连续模式
++	 *    状态机里不存在的 ACTIVE_SCAN）—— 应用在拍照前几乎总会发一次 START。
++	 */
++	if (mode_ == Mode::Off)
++		return;
+ 	if (androidAfTrigger == ANDROID_CONTROL_AF_TRIGGER_START) {
+-		ALOGI("AF 触发 START");
++		ALOGI("AF 触发 START（模式 %d，%s）", static_cast<int>(mode_),
++		      scanning_ ? "正在扫" : "未在扫");
+ 		triggered_ = true;
+-		startScan();
++		if (mode_ == Mode::Auto) {
++			startScan();
++		} else if (scanning_ && mode_ == Mode::ContinuousVideo) {
++			finishScan();          /* 视频：立刻停在目前最好的位置并锁 */
++		}
++		/* 连续拍照且正在扫：什么都不做，finishScan() 时 triggered_ 已置位 ⇒ 直接锁定。
++		 * 没在扫：triggered_ 置位即锁定，afState() 按 converged_ 报 FOCUSED/NOT_FOCUSED。 */
+ 	} else if (androidAfTrigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL) {
+ 		ALOGI("AF 触发 CANCEL");
+ 		triggered_ = false;
+-		scanning_ = false;
+-		converged_ = false;
+ 		stable_ = 0;
++		if (mode_ == Mode::Auto) {
++			scanning_ = false;
++			converged_ = false;
++		}
+ 	}
+ }
+ 
+@@ -118,14 +136,12 @@ void AutoFocus::startScan()
+ 	settle_ = kSettleFrames;   /* 起始位置也要等流水线把画面换过来再采第一个点 */
+ }
+ 
+-void AutoFocus::apply(int pos)
++bool AutoFocus::apply(int pos)
+ {
+-	if (!lens_)
+-		return;
+-	if (lens_->setPosition(pos)) {
+-		justMoved_ = true;
+-		bestPos_ = (bestScore_ <= 0.0) ? pos : bestPos_;
+-	}
++	if (!lens_ || !lens_->setPosition(pos))
++		return false;
++	justMoved_ = true;
++	return true;
+ }
+ 
+ /* 调用者必须已持锁。 */
+@@ -134,9 +150,16 @@ void AutoFocus::finishScan()
+ 	scanning_ = false;
+ 	converged_ = bestScore_ >= kMinScore;
+ 	stable_ = 0;
+-	settle_ = 0;    /* 搜索结束，后面的"画面变化重扫"判定不必再等稳定帧 */
+-	if (lens_ && lens_->position() != bestPos_)
+-		apply(bestPos_);
++	/*
++	 * 挪回最佳点之后，流水线里还有 kSettleFrames 帧是【细扫最后一个点】曝出来的。
++	 * ⚠️ 旧实现这里 settle_=0，紧接着拿这几帧旧画面去判"画面变化"：若 best+64 那一点的
++	 *    分数低于峰值的 70%，刚收敛就触发重扫，可能一轮接一轮地扫。
++	 * ⇒ 等流水线换过来，再把第一帧当"收敛后的基准分数"（refScore_），重扫只跟它比。
++	 */
++	settle_ = 0;
++	if (lens_ && lens_->position() != bestPos_ && apply(bestPos_))
++		settle_ = kSettleFrames;
++	refScore_ = -1.0;
+ 	ALOGI("AF 搜索结束：最佳位置 %d 分数 %.1f（%s）共 %d 次移动",
+ 	      bestPos_, bestScore_, converged_ ? "已合焦" : "未合焦（场景对比度太低）",
+ 	      moves_);
+@@ -267,6 +290,9 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 	if (hold_) {
+ 		ALOGI("AF 钉住解除，恢复自动搜索");
+ 		hold_ = false;
++		/* 连续模式：钉住期间镜头在别处，放开就重搜（不能把钉住位置的分数当成收敛基准）。 */
++		if (mode_ == Mode::ContinuousPicture || mode_ == Mode::ContinuousVideo)
++			startScan();
+ 	}
+ 
+ 	if (mode_ == Mode::Off)
+@@ -303,10 +329,27 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 		 * 单次对焦(triggered_)时锁定不重搜，等应用发 CANCEL/START。 */
+ 		if (triggered_)
+ 			return;
+-		if (bestScore_ > 0.0 && score < bestScore_ * kDropToRescan) {
++		if (settle_ > 0) {
++			settle_--;
++			return;
++		}
++		if (refScore_ < 0.0) {
++			refScore_ = score;        /* 收敛后第一帧稳定画面 = 基准 */
++			stable_ = 0;
++			return;
++		}
++		/*
++		 * ★ 两个方向都要看：
++		 *   变差（被摄物移动/换景）—— 旧实现只看这一个方向，而且是跟【扫描时】的峰值比；
++		 *   变好（比如对着白墙收敛成"未合焦"、分数 15，再转向有纹理的物体：失焦的新物体
++		 *   分数照样高于 0.7×15，旧实现永远不重扫，停在 PASSIVE_UNFOCUSED）。
++		 * 阈值 = max(相对 kRescanRel，绝对 kRescanAbs)：绝对下限挡住低分场景的噪声，
++		 * 也让 refScore_≈0（全平场景、或钉住后刚放开）时照样能触发。
++		 */
++		const double delta = std::fabs(score - refScore_);
++		if (delta > std::max(refScore_ * kRescanRel, kRescanAbs)) {
+ 			if (++stable_ >= kRescanFrames) {
+-				ALOGI("AF 画面变化（分数 %.1f → %.1f），重新搜索",
+-				      bestScore_, score);
++				ALOGI("AF 画面变化（基准 %.1f → %.1f），重新搜索", refScore_, score);
+ 				startScan();
+ 			}
+ 		} else {
+@@ -355,6 +398,11 @@ void AutoFocus::onFrame(const uint8_t *rgb, int w, int h, bool sceneStable)
+ 				break;
+ 			}
+ 		}
++		if (target >= 0 && moves_ >= kMaxMoves) {
++			ALOGW("AF 探测次数到上限 %d，按当前最佳结束", kMaxMoves);
++			finishScan();
++			return;
++		}
+ 		if (target >= 0) {
+ 			moves_++;
+ 			if (!lens_->setPosition(target)) {
+@@ -387,17 +435,21 @@ uint8_t AutoFocus::afState() const
+ 	std::lock_guard<std::mutex> lk(m_);
+ 	if (!lens_ || !lens_->usable() || mode_ == Mode::Off || hold_)
+ 		return ANDROID_CONTROL_AF_STATE_INACTIVE;
+-	if (mode_ == Mode::Auto && !triggered_)
+-		return ANDROID_CONTROL_AF_STATE_INACTIVE;
+-	if (scanning_) {
+-		if (mode_ == Mode::Auto || triggered_)
++	if (mode_ == Mode::Auto) {
++		if (!triggered_)
++			return ANDROID_CONTROL_AF_STATE_INACTIVE;
++		if (scanning_)
+ 			return ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
+-		return ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
++		return converged_ ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
++				  : ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
+ 	}
+-	if (locked())
+-		return ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
+-	if (mode_ == Mode::Auto || triggered_)
+-		return ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
++	/* 连续模式：状态机里只有 PASSIVE_* 与 *_LOCKED，没有 ACTIVE_SCAN。
++	 * 连续拍照收到 START 时若正在扫，按文档继续报 PASSIVE_SCAN，扫完直接进锁定态。 */
++	if (scanning_)
++		return ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
++	if (triggered_)
++		return converged_ ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
++				  : ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
+ 	return converged_ ? ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED
+ 			  : ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED;
+ }
+diff --git a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+index 971ec7f..859f95f 100644
+--- a/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
++++ b/src/libcamera/pipeline/qcom-ife/gaokun/AutoFocus.h
+@@ -66,10 +66,9 @@ private:
+ 	};
+ 
+ 	bool shouldScan() const;          /* 当前模式下该不该跑搜索 */
+-	bool locked() const;              /* 单次对焦(或已触发)且已收敛 = 锁定 */
+ 	void startScan();
+ 	void finishScan();
+-	void apply(int pos);
++	bool apply(int pos);              /* 挪马达并记 justMoved_；失败返回 false */
+ 
+ 	double sharpness(const uint8_t *rgb, int w, int h);
+ 
+@@ -82,7 +81,10 @@ private:
+ 						     标准卡场景：真峰 347、远端平坦区 33、
+ 						     近端 87 ⇒ 取 20 能把"平坦低分平台"
+ 						     判成未合焦。要按实测再校准。 */
+-	static constexpr double kDropToRescan = 0.70;   /* 连续模式：分数掉 30% 就重扫 */
++	/* 连续模式重扫：相对收敛后基准分数变化超过 30%（涨跌都算），且至少 kRescanAbs，
++	 * 连续 kRescanFrames 帧。绝对下限 = kMinScore/2，挡住低分场景里的噪声。 */
++	static constexpr double kRescanRel = 0.30;
++	static constexpr double kRescanAbs = kMinScore / 2;
+ 	static constexpr int kRescanFrames = 4;
+ 	static constexpr float kMinFocusDiopters = 10.0f;  /* 与 Metadata.cpp 声明一致 */
+ 	/* 降采样：网格步长 16 像素、每格内部再 4×4 平均。
+@@ -119,6 +121,7 @@ private:
+ 	int moves_ = 0;
+ 	double bestScore_ = 0.0;
+ 	int bestPos_ = 0;
++	double refScore_ = -1.0;         /* 收敛后第一帧稳定画面的分数；<0 = 还没取 */
+ 	bool justMoved_ = false;
+ 	int stable_ = 0;
+ 	uint8_t lensState_ = ANDROID_LENS_STATE_STATIONARY;
