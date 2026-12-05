@@ -1,0 +1,10 @@
+PKGNAME=dankmaterialshell-1.6
+PKGSEC=libs
+PKGDES="Desktop shell for Wayland compositors built with Quickshell and Go"
+PKGDEP="quickshell glibc"
+PKGRECOM="cava cliphist wl-clipboard matugen danksearch-1.6"
+PKGSUG="i2c-tools accountsservice tuned cups-pk-helper dgop-1.6 dank-greeter-1.6 dankcalendar-1.6"
+PKGPROV="dankmaterialshell dms dms-shell"
+PKGCONFL="dankmaterialshell dux-shell"
+
+BUILDDEP="go"
