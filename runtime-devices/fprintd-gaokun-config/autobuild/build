@@ -1,0 +1,4 @@
+install -Dm644 "$SRCDIR/autobuild/fprintd-gaokun.conf" \
+    "$PKGDIR/etc/systemd/system/fprintd.service.d/10-gaokun.conf"
+install -Dm644 "$SRCDIR/autobuild/PAM.md" \
+    "$PKGDIR/usr/share/doc/fprintd-gaokun-config/PAM.md"

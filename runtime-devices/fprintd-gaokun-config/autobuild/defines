@@ -1,0 +1,6 @@
+PKGNAME=fprintd-gaokun-config
+PKGSEC=misc
+PKGDES="Allow fprintd to access the Huawei Gaokun3 Goodix fingerprint sensor"
+PKGDEP="fprintd libfprint-gaokun>=1.94.10"
+
+ABHOST=noarch
