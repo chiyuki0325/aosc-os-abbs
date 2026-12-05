@@ -1,0 +1,11 @@
+PKGNAME=dgop-1.6
+PKGSEC=utils
+PKGDES="System and process monitoring CLI with REST API"
+PKGDEP="glibc"
+BUILDDEP="go"
+PKGPROV="dgop"
+PKGCONFL="dgop dux-gop"
+
+ABTYPE=gomod
+GO_PACKAGES=("cmd/dgop")
+GO_LDFLAGS=("-X main.Version=$PKGVER")
