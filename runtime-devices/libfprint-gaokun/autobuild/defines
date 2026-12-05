@@ -1,0 +1,22 @@
+PKGNAME=libfprint-gaokun
+PKGSEC=libs
+PKGDES="libfprint with the Goodix GDIX5125 (Huawei Gaokun3) fingerprint driver"
+PKGDEP="libgusb nss gdk-pixbuf"
+PKGPROV="libfprint==${PKGVER}"
+PKGCONFL="libfprint"
+PKGREP="libfprint"
+FAIL_ARCH="!(arm64)"
+
+# This is a device-specific replacement: only the Gaokun3 driver is built, so
+# no other fingerprint reader is supported by this library.  The ABI and
+# soname match the distro libfprint (1.94.10), which is what fprintd links to.
+ABTYPE=meson
+MESON_AFTER=(
+    '-Ddrivers=gaokun3_fpcmd'
+    '-Dintrospection=false'
+    '-Dudev_rules=disabled'
+    '-Dudev_hwdb=disabled'
+    '-Dgtk-examples=false'
+    '-Ddoc=false'
+    '-Dinstalled-tests=false'
+)
