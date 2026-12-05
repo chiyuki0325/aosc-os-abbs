@@ -1,0 +1,9 @@
+PKGNAME=dankcalendar-1.6
+PKGSEC=utils
+PKGDES="Calendar from the Dank Linux Suite"
+PKGDEP="glibc quickshell"
+BUILDDEP="go"
+PKGPROV="dankcalendar"
+PKGCONFL="dankcalendar dux-calendar"
+
+FAIL_ARCH="@(loongson3|retro)"
