@@ -1,0 +1,7 @@
+PKGNAME=dank-greeter-1.6
+PKGSEC=x11
+PKGDES="Greetd-based Greeter for the Dank Linux Suite"
+PKGDEP="glibc greetd quickshell"
+BUILDDEP="go"
+PKGPROV="dank-greeter"
+PKGCONFL="dank-greeter dux-greeter"
