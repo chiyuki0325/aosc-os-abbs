@@ -1,0 +1,6 @@
+PKGNAME=libcamera-gaokun-config
+PKGSEC=misc
+PKGDES="Prefer the Qualcomm IFE camera pipeline on Huawei Gaokun3"
+PKGDEP="libcamera-gaokun>=0.8.0-2"
+
+ABHOST=noarch

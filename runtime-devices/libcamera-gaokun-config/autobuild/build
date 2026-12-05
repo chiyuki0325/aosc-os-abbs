@@ -1,0 +1,2 @@
+install -Dm644 "$SRCDIR/autobuild/configuration.yaml" \
+    "$PKGDIR/etc/libcamera/configuration.yaml"
