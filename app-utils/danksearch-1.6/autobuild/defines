@@ -1,0 +1,10 @@
+PKGNAME=danksearch-1.6
+PKGSEC=utils
+PKGDES="Configurable filesystem search service"
+PKGDEP="glibc systemd"
+BUILDDEP="go"
+PKGPROV="danksearch"
+PKGCONFL="danksearch dux-search"
+
+ABTYPE=gomod
+GO_PACKAGES=("cmd/dsearch")
